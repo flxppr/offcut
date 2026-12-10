@@ -27,7 +27,10 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let viewport = egui::ViewportBuilder::default().with_title("Offcut").with_inner_size([1360.0, 820.0]).with_min_inner_size([800.0, 500.0]);
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        setup.instance_descriptor.backends = render::BACKENDS;
+    }
     let done = eframe::run_native("Offcut", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, args.first().map(Into::into))))));
     ffmpeg::wait_for_decoders();
     done

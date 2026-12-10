@@ -84,7 +84,7 @@ pub struct DecodeSpec {
 /// Decoder threads that have not finished yet.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
 
-/// Waits for decoders to put their FFmpeg away. Leaving while they do crashed the exit now and then.
+/// Waits for decoders to put their FFmpeg away, so none is left running.
 pub fn wait_for_decoders() {
     let since = Instant::now();
     while RUNNING.load(Ordering::SeqCst) > 0 && since.elapsed().as_secs() < 2 {
