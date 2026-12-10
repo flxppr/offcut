@@ -8,6 +8,8 @@ use std::collections::HashMap;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Not OpenGL: only having its driver loaded made about one exit in thirty crash.
 pub const BACKENDS: wgpu::Backends = wgpu::Backends::PRIMARY;
+/// How many numbers the shader gets for each layer.
+const UNIFORMS: usize = 40;
 /// How long before a cut the next clip starts loading.
 const PREROLL: f64 = 0.8;
 
@@ -353,7 +355,7 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLa
         let uv = nv12.then(|| plane(w / 2, h / 2, wgpu::TextureFormat::Rg8Unorm));
         let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
-            contents: &[0; 32 * 4],
+            contents: &[0; UNIFORMS * 4],
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let view = |t: &wgpu::Texture| t.create_view(&Default::default());
@@ -399,13 +401,14 @@ pub fn layer_size(l: &Layer, media: Option<&Media>, pic: (f64, f64), w: f64, h: 
     }
 }
 
-fn uniforms(l: &Layer, media: Option<&Media>, pic: &Picture, w: u32, h: u32, t: f64) -> [f32; 32] {
+fn uniforms(l: &Layer, media: Option<&Media>, pic: &Picture, w: u32, h: u32, t: f64) -> [f32; UNIFORMS] {
     let (cw, ch) = (w as f64, h as f64);
     let (lw, lh) = layer_size(l, media, (pic.w as f64, pic.h as f64), cw, ch);
     let (sin, cos) = l.rotation.to_radians().sin_cos();
     // Pixels have y down, clip space has y up.
     let (sx, sy) = (2.0 / cw, -2.0 / ch);
     let k = &l.clip.look;
+    let mask = k.mask.unwrap_or(Mask { shape: MaskShape::Circle, x: 0.0, y: 0.0, w: 1.0, h: 1.0, turn: 0.0, feather: 0.0, invert: false });
     let f = |v: f64| v as f32;
     let flag = |b: bool| if b { 1.0 } else { 0.0 };
     [
@@ -417,5 +420,7 @@ fn uniforms(l: &Layer, media: Option<&Media>, pic: &Picture, w: u32, h: u32, t: 
         k.key_tolerance, k.key_softness, k.corner, f(t.fract()),
         k.crop[0], k.crop[1], k.crop[2], k.crop[3],
         flag(k.flip_h), flag(k.flip_v), f(lw / lh), flag(pic.uv.is_some()),
+        mask.x, mask.y, mask.w, mask.h,
+        k.mask.map_or(0.0, |m| m.shape as u8 as f32 + 1.0), mask.turn.to_radians(), mask.feather, flag(mask.invert),
     ]
 }

@@ -8,6 +8,8 @@ struct Layer {
     edge: vec4f,      // key tolerance, key softness, corner, time
     crop: vec4f,      // left, top, right, bottom
     shape: vec4f,     // flip x, flip y, width / height, 1 for NV12
+    mask: vec4f,      // centre xy, size
+    mask_how: vec4f,  // shape (0 for none), turn, feather, inverted
 };
 @group(0) @binding(0) var<uniform> L: Layer;
 @group(0) @binding(1) var tex: texture_2d<f32>;
@@ -72,6 +74,28 @@ fn noise(p: vec2u, t: u32) -> f32 {
     return f32((h >> 22u) ^ h) / 4294967295.0;
 }
 
+// How much of the picture the mask leaves at `uv`.
+fn masked(uv: vec2f) -> f32 {
+    let shape = L.mask_how.x;
+    if shape < 0.5 { return 1.0; }
+    let wide = vec2f(L.shape.z, 1.0);
+    var d = (uv - 0.5 - L.mask.xy) * wide;
+    let s = sin(-L.mask_how.y);
+    let c = cos(-L.mask_how.y);
+    d = vec2f(d.x * c - d.y * s, d.x * s + d.y * c);
+    let half = max(L.mask.zw * wide * 0.5, vec2f(0.0001));
+    var dist = d.y;
+    if shape < 1.5 {
+        dist = (length(d / half) - 1.0) * min(half.x, half.y);
+    } else if shape < 2.5 {
+        let e = abs(d) - half;
+        dist = max(e.x, e.y);
+    }
+    let soft = L.mask_how.z * 0.5 + 0.001;
+    let shown = 1.0 - smoothstep(-soft, soft, dist);
+    return mix(shown, 1.0 - shown, L.mask_how.w);
+}
+
 fn shade(v: V) -> vec4f {
     var uv = v.uv;
     var alpha = 1.0;
@@ -87,6 +111,7 @@ fn shade(v: V) -> vec4f {
         let dist = length(max(d, vec2f(0.0))) - r;
         alpha *= 1.0 - smoothstep(-0.0015, 0.0015, dist);
     }
+    alpha *= masked(uv);
     if L.shape.x > 0.5 { uv.x = 1.0 - uv.x; }
     if L.shape.y > 0.5 { uv.y = 1.0 - uv.y; }
     let c = blurred(uv);

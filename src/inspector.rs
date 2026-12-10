@@ -175,6 +175,7 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
         *old = c;
     }
     if find_beats {
+        section(ui, "Mask", false, |ui| mask(ui, &mut l.mask));
         app.find_beats(id);
     }
 }
@@ -302,3 +303,30 @@ fn text(ui: &mut egui::Ui, x: &mut Text, fonts: &[(String, String)]) {
     row(ui, "Shadow", |ui| ui.checkbox(&mut x.shadow, ""));
     ui.add_space(4.0);
 }
+fn mask(ui: &mut egui::Ui, m: &mut Option<Mask>) {
+    const SHAPES: [(MaskShape, &str); 3] = [(MaskShape::Circle, "Oval"), (MaskShape::Box, "Box"), (MaskShape::Half, "Half")];
+    let mut shape = m.map(|m| m.shape);
+    row(ui, "Shape", |ui| {
+        let now = SHAPES.iter().find(|s| Some(s.0) == shape).map_or("None", |s| s.1);
+        egui::ComboBox::from_id_salt("mask").selected_text(now).show_ui(ui, |ui| {
+            ui.selectable_value(&mut shape, None, "None");
+            for (s, name) in SHAPES {
+                ui.selectable_value(&mut shape, Some(s), name);
+            }
+        });
+    });
+    let fresh = Mask { shape: MaskShape::Circle, x: 0.0, y: 0.0, w: 0.5, h: 0.5, turn: 0.0, feather: 0.0, invert: false };
+    *m = shape.map(|shape| Mask { shape, ..m.unwrap_or(fresh) });
+    if let Some(m) = m {
+        slider(ui, "X", &mut m.x, -0.5..=0.5);
+        slider(ui, "Y", &mut m.y, -0.5..=0.5);
+        if m.shape != MaskShape::Half {
+            slider(ui, "Width", &mut m.w, 0.01..=1.5);
+            slider(ui, "Height", &mut m.h, 0.01..=1.5);
+        }
+        row(ui, "Turn", |ui| ui.add(DragValue::new(&mut m.turn).range(-360.0..=360.0).suffix("°")));
+        slider(ui, "Soft edge", &mut m.feather, 0.0..=1.0);
+        row(ui, "Inside out", |ui| ui.checkbox(&mut m.invert, ""));
+    }
+}
+

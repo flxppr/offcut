@@ -235,6 +235,27 @@ pub struct Clip {
     /// Timeline position and length, in seconds.
     pub start: f64,
     pub dur: f64,
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub enum MaskShape {
+    Circle,
+    Box,
+    Half,
+}
+
+/// Shows only part of a picture. Places and sizes are shares of the picture.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Mask {
+    pub shape: MaskShape,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Degrees.
+    pub turn: f32,
+    pub feather: f32,
+    pub invert: bool,
+}
+
     /// Where in the file the clip begins, in file seconds.
     pub src_in: f64,
     pub speed: f64,
@@ -252,6 +273,7 @@ pub struct Clip {
     pub look: Look,
     pub muted: bool,
     /// Beat marks, in file seconds.
+    pub mask: Option<Mask>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub beats: Vec<f64>,
 }
@@ -273,6 +295,7 @@ impl Clip {
             fade_in: 0.0,
             fade_out: 0.0,
             transition: None,
+            mask: None,
             look: Look::default(),
             muted: false,
             beats: vec![],
