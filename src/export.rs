@@ -247,4 +247,65 @@ mod tests {
         assert!(probe(&red, 1).is_ok() && !dir.join("x.mp4").exists());
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// A file that turns from black to white, and from silence to a tone, after three seconds.
+    fn turning(dir: &Path) -> PathBuf {
+        let v = "color=black:s=320x180:r=30:d=6,drawbox=c=white:t=fill:enable='gte(t,3)'";
+        let a = "aevalsrc='if(gte(t,3),0.5*sin(2*PI*440*t),0)':d=6";
+        make(dir, "turning.mp4", &["-f", "lavfi", "-i", v, "-f", "lavfi", "-i", a, "-pix_fmt", "yuv420p", "-g", "30", "-shortest"])
+    }
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("offcut {name} {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    fn export(p: &Project, out: &Path) {
+        let s = Settings { path: out.into(), width: p.width, height: p.height, encoder: "libx264".into(), quality: 14 };
+        run(p, &s, &mut Compositor::headless().unwrap(), &Default::default()).unwrap();
+    }
+    /// When the sound starts.
+    fn onset(file: &Path) -> f64 {
+        let pcm = read_mono(file).unwrap();
+        pcm.iter().position(|s| s.unsigned_abs() > 3000).unwrap() as f64 / 11025.0
+    }
+
+    #[test]
+    fn speed_curves_keep_picture_and_sound_together() {
+        let dir = scratch("speed");
+        let mut p = Project { width: 320, height: 180, ..Default::default() };
+        p.media = vec![probe(&turning(&dir), 1).unwrap()];
+        let mut c = Clip::new(2, Source::Media(1), 0.0, 2.8);
+        // One second normal, then up to triple speed, which reaches the third second of the file two seconds in.
+        c.speed.keys = vec![Key { t: 1.0, v: 1.0, ease: Ease::Linear }, Key { t: 2.0, v: 3.0, ease: Ease::Linear }];
+        // Only the left half is left to see.
+        c.look.mask = Some(Mask { shape: MaskShape::Box, x: -0.25, y: 0.0, w: 0.5, h: 1.0, turn: 0.0, feather: 0.0, invert: false });
+        p.tracks[0].insert(c);
+        let out = dir.join("out.mp4");
+        export(&p, &out);
+        close(pixel(&out, 1.9, 50, 90), [0; 3]);
+        close(pixel(&out, 2.1, 50, 90), [255; 3]);
+        close(pixel(&out, 2.1, 250, 90), [0; 3]); // behind the mask
+        let heard = onset(&out);
+        assert!((heard - 2.0).abs() < 0.08, "the tone starts at {heard}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reversing_and_stabilizing_make_usable_files() {
+        use crate::bake::{self, Bake};
+        let dir = scratch("bake");
+        let m = probe(&turning(&dir), 1).unwrap();
+        // Seconds 1 to 5 backwards: white and loud first, then black and quiet from two seconds on.
+        let r = bake::run(&m, 1.0, 4.0, Bake::Reverse, &dir.join("made")).unwrap();
+        let rm = probe(&r, 2).unwrap();
+        assert!((rm.duration - 4.0).abs() < 0.15 && rm.has_audio, "lasts {}", rm.duration);
+        close(pixel(&r, 1.8, 50, 90), [255; 3]);
+        close(pixel(&r, 2.2, 50, 90), [0; 3]);
+        let pcm = read_mono(&r).unwrap();
+        let loud = |a: f64, b: f64| pcm[(a * 11025.0) as usize..(b * 11025.0) as usize].iter().any(|s| s.unsigned_abs() > 3000);
+        assert!(loud(0.2, 1.8) && !loud(2.2, 3.5));
+        let s = bake::run(&m, 0.0, 2.0, Bake::Steady, &dir.join("made")).unwrap();
+        assert!((probe(&s, 3).unwrap().duration - 2.0).abs() < 0.15);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
