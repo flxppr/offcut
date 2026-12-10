@@ -25,13 +25,26 @@ pub fn mix(p: &Project, from: f64, first: usize, c: &mut Command) -> String {
             let end = clip.end() + tail;
             let skip = (from - clip.start).max(0.0);
             let len = end - clip.start - skip;
-            let src = clip.src_in + skip * clip.speed;
+            let src = clip.src_at(skip);
             if len <= 0.01 || src >= m.duration {
                 continue;
             }
-            c.args(["-ss", &format!("{src:.6}"), "-t", &format!("{:.6}", len * clip.speed), "-i"]).arg(&m.path);
+            let length = clip.src_at(skip + len) - src;
+            c.args(["-ss", &format!("{src:.6}"), "-t", &format!("{length:.6}"), "-i"]).arg(&m.path);
             let mut f = format!("[{n}:a:0]aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo");
-            f += &tempo(clip.speed);
+            match &clip.speed.pieces(skip, skip + len)[..] {
+                [one] => f += &tempo(one.speed),
+                // A changing speed is played in steps, each cut to length so the sound stays in time.
+                many => {
+                    let k = many.len();
+                    f += &format!(",asplit={k}{};\n", (0..k).map(|j| format!("[s{n}_{j}]")).collect::<String>());
+                    for (j, p) in many.iter().enumerate() {
+                        let a = p.src - many[0].src;
+                        f += &format!("[s{n}_{j}]atrim={a:.6}:{:.6},asetpts=PTS-STARTPTS{},apad,atrim=0:{:.6}[p{n}_{j}];\n", a + p.len * p.speed, tempo(p.speed), p.len);
+                    }
+                    f += &format!("{}concat=n={k}:v=0:a=1", (0..k).map(|j| format!("[p{n}_{j}]")).collect::<String>());
+                }
+            }
             f += &format!(",volume='{}':eval=frame", volume_expr(&clip.volume, skip));
             let intro = clip.transition.map_or(0.0, |t| t.dur).max(clip.fade_in);
             // Only fades that have not finished by now; one cut in half starts part-way up.

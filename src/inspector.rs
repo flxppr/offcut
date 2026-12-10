@@ -87,24 +87,29 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
     }
     if moving {
         section(ui, "Speed", true, |ui| {
-            let mut speed = c.speed;
-            ui.horizontal(|ui| {
-                ui.add(DragValue::new(&mut speed).range(0.05..=100.0).speed(0.01).suffix("×"));
-                for s in [0.5, 1.0, 2.0] {
-                    if ui.button(format!("{s}×")).clicked() {
-                        speed = s;
+            let old = c.speed.base;
+            let before = c.speed.clone();
+            animated(ui, "Speed", &mut c.speed, t, frame, 100.0, "%", 5.0..=10000.0, 1.0);
+            if c.speed.keys.is_empty() {
+                ui.horizontal(|ui| {
+                    for s in [0.5, 1.0, 2.0] {
+                        if ui.button(format!("{s}×")).clicked() {
+                            c.speed.base = s;
+                        }
                     }
-                }
-            });
-            if speed != c.speed {
-                // The same piece of the file, played in more or less time.
-                let k = c.speed / speed;
-                c.speed = speed;
-                let room = next - c.start;
+                });
+            }
+            if c.speed != before {
                 let frames = |d: f64| ((d / frame).round() * frame).max(frame);
-                c.dur = frames(c.dur * k).min(room);
-                for a in c.anims_mut() {
-                    a.keys.iter_mut().for_each(|key| key.t *= k);
+                if c.speed.keys.is_empty() && before.keys.is_empty() {
+                    // The same piece of the file, played in more or less time.
+                    let k = old / c.speed.base;
+                    c.dur = frames(c.dur * k).min(next - c.start);
+                    for a in c.anims_mut().into_iter().skip(1) {
+                        a.keys.iter_mut().for_each(|key| key.t *= k);
+                    }
+                } else {
+                    c.dur = c.dur.min((app.project.max_dur(&c) / frame).floor() * frame).max(frame);
                 }
             }
         });
@@ -284,25 +289,6 @@ fn transition(ui: &mut egui::Ui, c: &mut Clip) {
     }
 }
 
-fn text(ui: &mut egui::Ui, x: &mut Text, fonts: &[(String, String)]) {
-    ui.add(egui::TextEdit::multiline(&mut x.content).desired_rows(2).desired_width(f32::INFINITY));
-    row(ui, "Font", |ui| {
-        let now = fonts.iter().find(|f| f.1 == x.font).map_or("Default", |f| f.0.as_str());
-        egui::ComboBox::from_id_salt("font").width(150.0).selected_text(now).show_ui(ui, |ui| {
-            for (name, file) in fonts {
-                ui.selectable_value(&mut x.font, file.clone(), name);
-            }
-        });
-    });
-    row(ui, "Size", |ui| ui.add(DragValue::new(&mut x.size).range(8.0..=800.0)));
-    row(ui, "Colour", |ui| ui.color_edit_button_srgba_unmultiplied(&mut x.color));
-    row(ui, "Outline", |ui| {
-        ui.add(DragValue::new(&mut x.outline).range(0.0..=40.0).speed(0.2));
-        ui.color_edit_button_srgba_unmultiplied(&mut x.outline_color);
-    });
-    row(ui, "Shadow", |ui| ui.checkbox(&mut x.shadow, ""));
-    ui.add_space(4.0);
-}
 fn mask(ui: &mut egui::Ui, m: &mut Option<Mask>) {
     const SHAPES: [(MaskShape, &str); 3] = [(MaskShape::Circle, "Oval"), (MaskShape::Box, "Box"), (MaskShape::Half, "Half")];
     let mut shape = m.map(|m| m.shape);
@@ -330,3 +316,22 @@ fn mask(ui: &mut egui::Ui, m: &mut Option<Mask>) {
     }
 }
 
+fn text(ui: &mut egui::Ui, x: &mut Text, fonts: &[(String, String)]) {
+    ui.add(egui::TextEdit::multiline(&mut x.content).desired_rows(2).desired_width(f32::INFINITY));
+    row(ui, "Font", |ui| {
+        let now = fonts.iter().find(|f| f.1 == x.font).map_or("Default", |f| f.0.as_str());
+        egui::ComboBox::from_id_salt("font").width(150.0).selected_text(now).show_ui(ui, |ui| {
+            for (name, file) in fonts {
+                ui.selectable_value(&mut x.font, file.clone(), name);
+            }
+        });
+    });
+    row(ui, "Size", |ui| ui.add(DragValue::new(&mut x.size).range(8.0..=800.0)));
+    row(ui, "Colour", |ui| ui.color_edit_button_srgba_unmultiplied(&mut x.color));
+    row(ui, "Outline", |ui| {
+        ui.add(DragValue::new(&mut x.outline).range(0.0..=40.0).speed(0.2));
+        ui.color_edit_button_srgba_unmultiplied(&mut x.outline_color);
+    });
+    row(ui, "Shadow", |ui| ui.checkbox(&mut x.shadow, ""));
+    ui.add_space(4.0);
+}

@@ -75,7 +75,7 @@ pub fn probe(path: &Path, id: u64) -> Result<Media, String> {
 pub struct DecodeSpec {
     pub media: Media,
     pub src_in: f64,
-    pub speed: f64,
+    pub speed: crate::model::Anim,
     pub fps: u32,
     pub w: u32,
     pub h: u32,
@@ -155,7 +155,8 @@ impl Decoder {
 }
 
 fn decode(s: DecodeSpec, first: i64, tx: SyncSender<Vec<u8>>) {
-    let from = s.src_in + first as f64 / s.fps as f64 * s.speed;
+    let start = first as f64 / s.fps as f64;
+    let from = s.src_in + s.speed.travelled(start);
     let mut c = command("ffmpeg");
     c.args(["-v", "error"]);
     if s.media.kind == MediaKind::Video {
@@ -171,7 +172,17 @@ fn decode(s: DecodeSpec, first: i64, tx: SyncSender<Vec<u8>>) {
     }
     let matrix = if s.media.assume_bt709 { ":in_color_matrix=bt709" } else { "" };
     let (format, matrix) = if s.nv12() { ("nv12", format!("{matrix}:out_color_matrix=bt709:out_range=tv")) } else { ("rgba", matrix.into()) };
-    let vf = format!("setpts=(PTS-STARTPTS)/{},fps={},scale={}:{}:flags=bilinear{matrix}", s.speed, s.fps, s.w, s.h);
+    // When each moment of the file is due on the timeline.
+    let pieces = s.speed.pieces(start, f64::INFINITY);
+    let due = pieces.iter().enumerate().rev().fold(String::new(), |later, (i, p)| {
+        let this = format!("{:.6}+(T-{:.6})/{:.6}", p.at - start, p.src - pieces[0].src, p.speed);
+        match pieces.get(i + 1) {
+            Some(next) => format!("if(lt(T-STARTT,{:.6}),{this},{later})", next.src - pieces[0].src),
+            None => this,
+        }
+    });
+    let due = due.replace("(T-", "(T-STARTT-");
+    let vf = format!("setpts='({due})/TB',fps={},scale={}:{}:flags=bilinear{matrix}", s.fps, s.w, s.h);
     c.arg("-i").arg(&s.media.path);
     c.args(["-map", "0:v:0", "-an", "-sn", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", format, "pipe:1"]);
     let Ok(mut child) = c.stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return };

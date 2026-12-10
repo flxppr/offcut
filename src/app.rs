@@ -1036,7 +1036,7 @@ fn sound(p: &Project) -> impl PartialEq + use<> {
             Source::Text(_) => Source::Text(Text::default()), // words make no sound
             s => s.clone(),
         };
-        (source, [c.start, c.dur, c.src_in, c.speed, c.fade_in, c.fade_out], c.volume.clone(), c.muted, c.transition)
+        (source, [c.start, c.dur, c.src_in, c.fade_in, c.fade_out], c.speed.clone(), c.volume.clone(), c.muted, c.transition)
     };
     p.tracks.iter().map(|t| (t.muted, t.clips.iter().map(heard).collect::<Vec<_>>())).collect::<Vec<_>>()
 }

@@ -234,7 +234,7 @@ fn drag(app: &mut App, d: &mut Drag, pos: Pos2, rows: &[(usize, f32, f32)], free
                 None => 0.0,
             };
             // Cannot start before the file does.
-            let floor = if d.before.max_dur(&c).is_finite() { floor.max(c.start - c.src_in / c.speed) } else { floor };
+            let floor = if d.before.max_dur(&c).is_finite() { floor.max(c.start - c.src_in / c.speed.at(0.0)) } else { floor };
             let f = app.project.frame();
             let s = app.project.snap(d.snapped.unwrap_or(t)).clamp(floor, (c.end() - f).max(floor));
             let mut new = c;
@@ -362,7 +362,7 @@ fn clip(app: &App, ui: &egui::Ui, lanes: Rect, rect: Rect, tr: &Track, c: &Clip)
     let p = ui.painter_at(seen.expand(1.0).intersect(lanes));
     p.rect_filled(rect, 3.0, fill.gamma_multiply(dim));
     let sketch = media.and_then(|m| app.sketches.get(&m.path));
-    let file_time = |x: f32| c.src_in + (to_t(app, x) - c.start) * c.speed;
+    let file_time = |x: f32| c.src_at(to_t(app, x) - c.start);
 
     if let Some(s) = sketch.filter(|s| tr.kind == TrackKind::Video && !s.thumbs.is_empty()) {
         let top = rect.top() + 15.0;
@@ -411,7 +411,7 @@ fn clip(app: &App, ui: &egui::Ui, lanes: Rect, rect: Rect, tr: &Track, c: &Clip)
             p.vline(x, rect.top() + 15.0..=rect.top() + 22.0, Stroke::new(1.0, ACCENT));
         }
     }
-    for k in [&c.x, &c.y, &c.scale, &c.rotation, &c.opacity, &c.volume].into_iter().flat_map(|a| &a.keys) {
+    for k in [&c.speed, &c.x, &c.y, &c.scale, &c.rotation, &c.opacity, &c.volume].into_iter().flat_map(|a| &a.keys) {
         let at = pos2(to_x(app, c.start + k.t), rect.bottom() - 6.0);
         let d = 3.5;
         let pts = vec![at - vec2(d, 0.0), at - vec2(0.0, d), at + vec2(d, 0.0), at + vec2(0.0, d)];
@@ -421,7 +421,11 @@ fn clip(app: &App, ui: &egui::Ui, lanes: Rect, rect: Rect, tr: &Track, c: &Clip)
         Source::Text(t) => t.content.lines().next().unwrap_or("").to_string(),
         Source::Media(_) => media.map(Media::name).unwrap_or_default(),
     };
-    let name = if (c.speed - 1.0).abs() > 1e-3 { format!("{name}  {:.2}×", c.speed) } else { name };
+    let name = match c.speed.base {
+        _ if !c.speed.keys.is_empty() => format!("{name}  (speed curve)"),
+        s if (s - 1.0).abs() > 1e-3 => format!("{name}  {s:.2}×"),
+        _ => name,
+    };
     p.text(pos2(seen.left().max(rect.left()) + 5.0, rect.top() + 1.0), Align2::LEFT_TOP, name, FontId::proportional(11.0), Color32::from_gray(230));
     if app.selection.contains(&c.id) {
         p.rect_stroke(rect, 3.0, Stroke::new(2.0, ACCENT), StrokeKind::Inside);

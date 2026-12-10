@@ -196,7 +196,7 @@ mod tests {
 
         p.tracks[0].insert(Clip::new(10, Source::Media(1), 0.0, 2.0));
         let mut b = Clip::new(11, Source::Media(2), 2.0, 2.0);
-        b.speed = 2.0;
+        b.speed.base = 2.0;
         b.transition = Some(Transition { kind: TransitionKind::Crossfade, dur: 1.0 });
         b.fade_out = 1.0;
         p.tracks[0].insert(b);

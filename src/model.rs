@@ -75,6 +75,59 @@ impl Anim {
             self.keys.insert(i, Key { t, v, ease: Ease::Smooth });
         }
     }
+
+    // The rest treats the value as a speed.
+
+    /// Stretches of steady speed as (start, speed). The first one reaches back forever, the last one on forever.
+    fn knots(&self) -> Vec<(f64, f64)> {
+        let (Some(first), Some(last)) = (self.keys.first(), self.keys.last()) else { return vec![(f64::NEG_INFINITY, self.base)] };
+        let mut out = vec![(f64::NEG_INFINITY, first.v)];
+        // Fine enough to look smooth, few enough for FFmpeg.
+        let step = ((last.t - first.t) / 48.0).max(0.1);
+        let mut t = first.t;
+        while t < last.t - 1e-9 {
+            let end = (t + step).min(last.t);
+            out.push((t, self.at((t + end) / 2.0)));
+            t = end;
+        }
+        out.push((last.t, last.v));
+        out
+    }
+    /// The stretches of steady speed between two moments.
+    pub fn pieces(&self, from: f64, to: f64) -> Vec<Piece> {
+        let knots = self.knots();
+        let mut src = self.travelled(from);
+        let mut out = vec![];
+        for (i, &(start, speed)) in knots.iter().enumerate() {
+            let end = knots.get(i + 1).map_or(f64::INFINITY, |k| k.0);
+            let (a, b) = (start.max(from), end.min(to));
+            if b > a {
+                out.push(Piece { at: a, len: b - a, src, speed });
+                src += (b - a) * speed;
+            }
+        }
+        out
+    }
+    /// How far into the file `t` seconds of playing gets.
+    pub fn travelled(&self, t: f64) -> f64 {
+        let knots = self.knots();
+        let (lo, hi) = (t.min(0.0), t.max(0.0));
+        let far: f64 = knots
+            .iter()
+            .enumerate()
+            .map(|(i, &(start, speed))| {
+                let end = knots.get(i + 1).map_or(f64::INFINITY, |k| k.0);
+                (end.min(hi) - start.max(lo)).max(0.0) * speed
+            })
+            .sum();
+        if t < 0.0 { -far } else { far }
+    }
+    /// How long playing takes to get `src` seconds into the file.
+    pub fn time_for(&self, src: f64) -> f64 {
+        let pieces = self.pieces(0.0, f64::INFINITY);
+        let p = pieces.iter().rev().find(|p| p.src <= src).unwrap_or(&pieces[0]);
+        p.at + (src - p.src) / p.speed
+    }
     /// The same animation seen from a clip that starts `by` seconds later.
     fn shifted(&self, by: f64) -> Self {
         let mut a = self.clone();
@@ -82,6 +135,32 @@ impl Anim {
         a
     }
 }
+
+/// Speed was a plain number before it could change over time.
+fn number_or_anim<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Anim, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Either {
+        Number(f64),
+        Anim(Anim),
+    }
+    Ok(match Either::deserialize(d)? {
+        Either::Number(v) => Anim::new(v),
+        Either::Anim(a) => a,
+    })
+}
+
+/// A stretch of steady speed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Piece {
+    /// Seconds since the clip started.
+    pub at: f64,
+    pub len: f64,
+    /// File seconds since the clip started.
+    pub src: f64,
+    pub speed: f64,
+}
+pub const SPEEDS: std::ops::RangeInclusive<f64> = 0.05..=100.0;
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub enum MediaKind {
@@ -258,7 +337,9 @@ pub struct Mask {
 
     /// Where in the file the clip begins, in file seconds.
     pub src_in: f64,
-    pub speed: f64,
+    /// File seconds per timeline second.
+    #[serde(deserialize_with = "number_or_anim")]
+    pub speed: Anim,
     /// Offset from the centre, as a share of the canvas.
     pub x: Anim,
     pub y: Anim,
@@ -285,7 +366,7 @@ impl Clip {
             start,
             dur,
             src_in: 0.0,
-            speed: 1.0,
+            speed: Anim::new(1.0),
             x: Anim::new(0.0),
             y: Anim::new(0.0),
             scale: Anim::new(1.0),
@@ -304,25 +385,30 @@ impl Clip {
     pub fn end(&self) -> f64 {
         self.start + self.dur
     }
-    pub fn anims_mut(&mut self) -> [&mut Anim; 6] {
-        [&mut self.x, &mut self.y, &mut self.scale, &mut self.rotation, &mut self.opacity, &mut self.volume]
+    pub fn anims_mut(&mut self) -> [&mut Anim; 7] {
+        [&mut self.speed, &mut self.x, &mut self.y, &mut self.scale, &mut self.rotation, &mut self.opacity, &mut self.volume]
     }
     /// Moves the left edge to `start` and keeps everything else where it is on screen.
     pub fn trim_left(&mut self, start: f64) {
         let by = start - self.start;
         self.start = start;
         self.dur -= by;
-        self.src_in = (self.src_in + by * self.speed).max(0.0);
+        self.src_in = self.src_at(by).max(0.0);
         for a in self.anims_mut() {
             *a = a.shifted(by);
         }
     }
+    /// The file second that plays `local` seconds into the clip.
+    pub fn src_at(&self, local: f64) -> f64 {
+        self.src_in + self.speed.travelled(local)
+    }
     /// Beat marks that fall inside the clip, as timeline seconds.
     pub fn beat_times(&self) -> impl Iterator<Item = f64> + '_ {
-        self.beats
-            .iter()
-            .map(|b| self.start + (b - self.src_in) / self.speed)
-            .filter(|t| *t >= self.start && *t <= self.end())
+        let pieces = if self.beats.is_empty() { vec![] } else { self.speed.pieces(0.0, self.dur) };
+        pieces.into_iter().flat_map(move |p| {
+            let inside = self.beats.iter().map(move |b| (b - self.src_in - p.src) / p.speed).filter(move |t| *t >= 0.0 && *t < p.len);
+            inside.map(move |t| self.start + p.at + t)
+        })
     }
     fn fade(&self, local: f64) -> f64 {
         let mut f = 1.0;
@@ -425,7 +511,8 @@ impl Project {
         }
         for c in self.tracks.iter().flat_map(|t| &t.clips) {
             let ok = c.start.is_finite() && c.start >= 0.0 && c.dur > 0.0 && c.dur.is_finite();
-            if !ok || !(0.05..=100.0).contains(&c.speed) || !c.src_in.is_finite() || c.src_in < 0.0 {
+            let paces = c.speed.keys.iter().map(|k| k.v).chain([c.speed.base]);
+            if !ok || !paces.into_iter().all(|s| SPEEDS.contains(&s)) || !c.src_in.is_finite() || c.src_in < 0.0 {
                 return Err(format!("clip {} has an impossible time or speed", c.id));
             }
         }
@@ -465,7 +552,7 @@ impl Project {
     /// How long a clip may get before it runs out of file. Pictures and text never do.
     pub fn max_dur(&self, clip: &Clip) -> f64 {
         match self.media_of(clip) {
-            Some(m) if m.kind != MediaKind::Image => (m.duration - clip.src_in) / clip.speed,
+            Some(m) if m.kind != MediaKind::Image => clip.speed.time_for(m.duration - clip.src_in),
             _ => f64::INFINITY,
         }
     }
@@ -596,7 +683,7 @@ mod tests {
     fn split_keeps_the_source_and_keys_lined_up() {
         let mut p = project();
         let c = p.clip_mut(2).unwrap();
-        c.speed = 2.0;
+        c.speed.base = 2.0;
         c.x.put_key(0.0, 0.0, 0.01);
         c.x.put_key(4.0, 4.0, 0.01);
         c.x.keys[0].ease = Ease::Linear;
@@ -606,6 +693,31 @@ mod tests {
         assert_eq!(r.src_in, 3.0, "1.5 s at double speed is 3 s of file");
         assert_eq!(l.x.at(1.5), r.x.at(0.0), "the animation does not jump at the cut");
         assert!(p.split(2, 1.0).is_none(), "nothing to split at the edge");
+    }
+
+    #[test]
+    fn speed_curves_add_up() {
+        let mut p = project();
+        let c = p.clip_mut(2).unwrap();
+        // From normal to three times the speed over two seconds: on average double.
+        c.speed.keys = vec![Key { t: 1.0, v: 1.0, ease: Ease::Linear }, Key { t: 3.0, v: 3.0, ease: Ease::Linear }];
+        assert!((c.src_at(1.0) - 1.0).abs() < 1e-9 && (c.src_at(3.0) - 5.0).abs() < 1e-9 && (c.src_at(4.0) - 8.0).abs() < 1e-9);
+        assert!((c.speed.time_for(5.0) - 3.0).abs() < 1e-9);
+        let pieces = c.speed.pieces(0.5, 3.5);
+        assert!((pieces.iter().map(|p| p.len).sum::<f64>() - 3.0).abs() < 1e-9);
+        c.beats = vec![5.0];
+        assert!((c.beat_times().next().unwrap() - 4.0).abs() < 1e-9, "the beat moves with the speed");
+        let (full, r) = (c.clone(), p.split(2, 3.0).unwrap());
+        let r = p.clip(r).unwrap();
+        assert!((r.src_in - full.src_at(2.0)).abs() < 1e-9 && (r.src_at(1.0) - full.src_at(3.0)).abs() < 0.02, "cutting changes nothing");
+    }
+
+    #[test]
+    fn old_projects_still_open() {
+        let mut v = serde_json::to_value(project()).unwrap();
+        v["tracks"][0]["clips"][0]["speed"] = 2.0.into();
+        let p: Project = serde_json::from_value(v).unwrap();
+        assert_eq!(p.tracks[0].clips[0].speed, Anim::new(2.0));
     }
 
     #[test]
@@ -632,7 +744,7 @@ mod tests {
     fn bad_projects_are_refused() {
         let mut p = project();
         assert!(p.validate().is_ok());
-        p.clip_mut(2).unwrap().speed = 0.0;
+        p.clip_mut(2).unwrap().speed.base = 0.0;
         assert!(p.validate().is_err());
     }
 }

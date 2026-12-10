@@ -204,7 +204,7 @@ impl Compositor {
                 let zoom = clip.scale.keys.iter().map(|k| k.v).fold(clip.scale.base, f64::max).max(0.1);
                 let fit = (w as f64 / m.width as f64).min(h as f64 / m.height as f64) * if wait { zoom } else { 1.0 };
                 let dim = |n: u32| ((n as f64 * fit.min(1.0)).round() as u32).clamp(2, 8192) & !1;
-                let spec = DecodeSpec { media: m.clone(), src_in: clip.src_in, speed: clip.speed, fps: p.fps, w: dim(m.width), h: dim(m.height) };
+                let spec = DecodeSpec { media: m.clone(), src_in: clip.src_in, speed: clip.speed.clone(), fps: p.fps, w: dim(m.width), h: dim(m.height) };
                 let k = if m.kind == MediaKind::Image { 0 } else { (local * p.fps as f64 + 1e-4).floor().max(0.0) as i64 };
                 let reopen = match &slot.dec {
                     None => true,
