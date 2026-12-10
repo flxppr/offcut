@@ -1,6 +1,7 @@
 //! The editor window.
 use crate::audio::{self, Player};
 use crate::bake::{self, Bake};
+use crate::captions;
 use crate::export::{self, Progress, Settings};
 use crate::ffmpeg;
 use crate::model::*;
@@ -250,6 +251,10 @@ impl App {
     fn import(&mut self, files: Vec<PathBuf>, to_timeline: bool) {
         self.drop_at = self.playhead;
         for f in files {
+            if f.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt")) {
+                self.import_captions(&f);
+                continue;
+            }
             self.busy += 1;
             self.jobs.send(Job::Import(f, to_timeline)).ok();
         }
@@ -275,6 +280,33 @@ impl App {
             self.say(if what == Bake::Reverse { "Reversing…" } else { "Stabilizing…" });
         }
     }
+    /// Puts the lines of a caption file on a track of their own.
+    fn import_captions(&mut self, file: &Path) {
+        let lines = std::fs::read(file).map(|b| captions::parse(&String::from_utf8_lossy(&b))).unwrap_or_default();
+        if lines.is_empty() {
+            return self.say(format!("No captions found in {}", file.display()));
+        }
+        let mut track = Track::new(TrackKind::Video);
+        for (start, end, content) in &lines {
+            let (start, end) = (self.project.snap(*start), self.project.snap(*end));
+            // Some files have lines that overlap; the next one wins.
+            if let Some(last) = track.clips.last_mut()
+                && last.end() > start
+            {
+                last.dur = start - last.start;
+            }
+            let text = Text { content: content.clone(), font: self.default_font(), size: 56.0, outline: 4.0, ..Default::default() };
+            let mut c = Clip::new(self.project.new_id(), Source::Text(text), start, (end - start).max(self.project.frame()));
+            c.y.base = 0.38;
+            track.clips.push(c);
+        }
+        track.clips.retain(|c| c.dur > 0.0);
+        self.project.tracks.push(track);
+        self.say(format!("Added {} captions", lines.len()));
+    }
+    fn default_font(&self) -> String {
+        self.fonts.get().and_then(|f| f.iter().find(|f| f.0 == "Arial Bold").or(f.first())).map(|f| f.1.clone()).unwrap_or_default()
+    }
     /// Puts a clip on the wanted track, or the first one with room, or a new one.
     fn place(&mut self, mut clip: Clip, kind: TrackKind, wanted: Option<usize>) {
         clip.start = self.project.snap(clip.start);
@@ -299,7 +331,7 @@ impl App {
         end
     }
     fn add_text(&mut self) {
-        let font = self.fonts.get().and_then(|f| f.iter().find(|f| f.0 == "Arial Bold").or(f.first())).map(|f| f.1.clone()).unwrap_or_default();
+        let font = self.default_font();
         let clip = Clip::new(self.project.new_id(), Source::Text(Text { font, ..Default::default() }), self.project.snap(self.playhead), 3.0);
         // In front of everything else on screen.
         let top = self.project.tracks.iter().rposition(|t| t.kind == TrackKind::Video && !t.clips.is_empty()).unwrap_or(0);
