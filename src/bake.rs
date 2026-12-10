@@ -1,0 +1,79 @@
+//! Changes that need the whole clip at once, so they make a new file.
+use crate::ffmpeg::command;
+use crate::model::Media;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Bake {
+    Reverse,
+    Steady,
+}
+
+/// Makes the new file in `dir` from `len` seconds of `m`, starting at `from`.
+pub fn run(m: &Media, from: f64, len: f64, what: Bake, dir: &Path) -> Result<PathBuf, String> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let stem = m.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let word = if what == Bake::Reverse { "reversed" } else { "steady" };
+    let dir = dir.join(stamp.to_string());
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let out = dir.join(format!("{stem} {word}.mkv"));
+    // FFmpeg runs inside a folder of its own, because filters trip over Windows paths.
+    let work = std::env::temp_dir().join(format!("offcut-bake-{stamp}"));
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let source = m.path.canonicalize().map_err(|_| "the file is missing".to_string())?;
+    let len = len.min(m.duration - from);
+    let result = match what {
+        Bake::Reverse => reverse(&source, from, len, &work, &out),
+        Bake::Steady => steady(&source, from, len, &work, &out),
+    };
+    std::fs::remove_dir_all(&work).ok();
+    if result.is_err() {
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    result.map(|()| out)
+}
+
+fn go(mut c: Command) -> Result<(), String> {
+    let out = c.output().map_err(|e| format!("could not run ffmpeg: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("ffmpeg failed").to_string())
+}
+
+fn ffmpeg(source: &Path, from: f64, len: f64, work: &Path) -> Command {
+    let mut c = command("ffmpeg");
+    c.current_dir(work).args(["-y", "-v", "error", "-ss", &format!("{from:.6}"), "-t", &format!("{len:.6}"), "-i"]).arg(source);
+    c
+}
+const KEEP: [&str; 14] = ["-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-crf", "14", "-preset", "veryfast", "-c:a", "pcm_s16le", "-f", "matroska"];
+
+/// Turning a whole clip around would hold every frame in memory, so it goes a second at a time.
+fn reverse(source: &Path, from: f64, len: f64, work: &Path, out: &Path) -> Result<(), String> {
+    let mut list = String::new();
+    for i in (0..len.ceil().max(1.0) as usize).rev() {
+        let a = i as f64;
+        let name = format!("{i}.mkv");
+        let mut c = ffmpeg(source, from + a, (len - a).min(1.0), work);
+        c.args(["-vf", "reverse", "-af", "areverse"]).args(KEEP).arg(&name);
+        go(c)?;
+        // A sliver at the end can come out with no frames in it.
+        if std::fs::metadata(work.join(&name)).is_ok_and(|f| f.len() > 2000) {
+            list += &format!("file {name}\n");
+        }
+    }
+    std::fs::write(work.join("list.txt"), list).map_err(|e| e.to_string())?;
+    let mut c = command("ffmpeg");
+    c.current_dir(work).args(["-y", "-v", "error", "-f", "concat", "-i", "list.txt", "-map", "0", "-c", "copy"]).arg(out);
+    go(c)
+}
+
+fn steady(source: &Path, from: f64, len: f64, work: &Path, out: &Path) -> Result<(), String> {
+    let mut look = ffmpeg(source, from, len, work);
+    look.args(["-an", "-vf", "vidstabdetect=result=shake.trf:shakiness=6", "-f", "null", "-"]);
+    go(look)?;
+    let mut c = ffmpeg(source, from, len, work);
+    c.args(["-vf", "vidstabtransform=input=shake.trf:smoothing=30:optzoom=1:interpol=bicubic"]).args(KEEP).arg(out);
+    go(c)
+}

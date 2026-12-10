@@ -1,5 +1,6 @@
 //! The panel on the right: everything about the selected clip.
 use crate::app::{ACCENT, App};
+use crate::bake::Bake;
 use crate::model::*;
 use eframe::egui::{self, Color32, DragValue, Slider, pos2, vec2};
 use std::ops::RangeInclusive;
@@ -59,6 +60,7 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
     let t = (app.playhead - c.start).clamp(0.0, c.dur);
     let frame = app.project.frame();
     let mut find_beats = false;
+    let mut bake = None;
 
     let name = match (&c.source, &media) {
         (Source::Text(_), _) => "Text".into(),
@@ -112,6 +114,16 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
                     c.dur = c.dur.min((app.project.max_dur(&c) / frame).floor() * frame).max(frame);
                 }
             }
+            if seen {
+                ui.horizontal(|ui| {
+                    if ui.button("Reverse").on_hover_text("Makes a backwards copy of this piece").clicked() {
+                        bake = Some(Bake::Reverse);
+                    }
+                    if ui.button("Stabilize").on_hover_text("Makes a copy with the camera shake taken out").clicked() {
+                        bake = Some(Bake::Steady);
+                    }
+                });
+            }
         });
     }
     if heard {
@@ -163,6 +175,7 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
             }
             slider(ui, "Round corners", &mut l.corner, 0.0..=1.0);
         });
+        section(ui, "Mask", false, |ui| mask(ui, &mut l.mask));
         section(ui, "Green screen", false, |ui| {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut l.key_on, "Remove this colour");
@@ -179,8 +192,10 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
     {
         *old = c;
     }
+    if let Some(what) = bake {
+        app.bake(id, what);
+    }
     if find_beats {
-        section(ui, "Mask", false, |ui| mask(ui, &mut l.mask));
         app.find_beats(id);
     }
 }

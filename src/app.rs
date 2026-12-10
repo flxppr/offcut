@@ -1,5 +1,6 @@
 //! The editor window.
 use crate::audio::{self, Player};
+use crate::bake::{self, Bake};
 use crate::export::{self, Progress, Settings};
 use crate::ffmpeg;
 use crate::model::*;
@@ -31,6 +32,8 @@ enum Msg {
     Thumb(PathBuf, f64, Vec<u8>),
     Peaks(PathBuf, Vec<u8>),
     Beats(u64, Vec<f64>),
+    /// For the clip that started at this second of this file.
+    Baked(u64, u64, f64, Result<Media, String>),
     Encoders(Vec<(&'static str, &'static str)>),
     Exported(Result<PathBuf, String>),
     Trouble(String),
@@ -40,6 +43,7 @@ enum Job {
     Import(PathBuf, bool),
     Examine(Media),
     Beats(u64, PathBuf),
+    Bake(u64, Media, f64, f64, Bake),
 }
 
 struct ExportForm {
@@ -262,6 +266,15 @@ impl App {
             self.jobs.send(Job::Beats(clip, m.path.clone())).ok();
         }
     }
+    pub fn bake(&mut self, clip: u64, what: Bake) {
+        if let Some(c) = self.project.clip(clip)
+            && let Some(m) = self.project.media_of(c)
+        {
+            self.busy += 1;
+            self.jobs.send(Job::Bake(clip, m.clone(), c.src_in, c.speed.travelled(c.dur), what)).ok();
+            self.say(if what == Bake::Reverse { "Reversing…" } else { "Stabilizing…" });
+        }
+    }
     /// Puts a clip on the wanted track, or the first one with room, or a new one.
     fn place(&mut self, mut clip: Clip, kind: TrackKind, wanted: Option<usize>) {
         clip.start = self.project.snap(clip.start);
@@ -334,6 +347,27 @@ impl App {
                         c.beats = beats;
                     }
                     self.say(if n > 0 { format!("Marked {n} beats. Clips snap to them.") } else { "No steady beat found.".into() });
+                }
+                Msg::Baked(_, _, _, Err(e)) => {
+                    self.busy -= 1;
+                    self.say(format!("That did not work: {e}"));
+                }
+                Msg::Baked(clip, from, src_in, Ok(mut m)) => {
+                    self.busy -= 1;
+                    m.id = self.project.new_id();
+                    let id = m.id;
+                    // Unless it was cut or swapped meanwhile.
+                    match self.project.clip_mut(clip).filter(|c| c.source == Source::Media(from) && c.src_in == src_in) {
+                        Some(c) => {
+                            c.source = Source::Media(id);
+                            c.src_in = 0.0;
+                            c.beats.clear();
+                            self.project.media.push(m.clone());
+                            self.examine(m);
+                            self.say("Done");
+                        }
+                        None => self.say("The clip changed while that was running, so it was left alone."),
+                    }
                 }
                 Msg::Encoders(e) if e.is_empty() => {}
                 Msg::Encoders(e) => self.encoders = e,
@@ -1053,6 +1087,15 @@ fn worker(todo: Receiver<Job>, out: Sender<Msg>, ctx: egui::Context) {
                 let beats = ffmpeg::read_mono(&path).map(|p| audio::beats(&p)).unwrap_or_default();
                 out.send(Msg::Beats(id, beats)).ok();
             }
+            Job::Bake(clip, m, from, len, what) => {
+                let (out, ctx) = (out.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let dir = data_dir().unwrap_or_else(std::env::temp_dir).join("made");
+                    let made = bake::run(&m, from, len, what, &dir).and_then(|f| ffmpeg::probe(&f, 0));
+                    out.send(Msg::Baked(clip, m.id, from, made)).ok();
+                    ctx.request_repaint();
+                });
+            }
             // Slow, so it must not hold up the next import.
             Job::Examine(m) => {
                 let (out, ctx) = (out.clone(), ctx.clone());
@@ -1082,11 +1125,14 @@ fn examine(m: Media, out: Sender<Msg>, ctx: egui::Context) {
     }
 }
 
-fn autosave_path() -> Option<PathBuf> {
+fn data_dir() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("XDG_DATA_HOME")).map(PathBuf::from);
     let dir = base.or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))?.join("Offcut");
     std::fs::create_dir_all(&dir).ok()?;
-    Some(dir.join("autosave.offcut"))
+    Some(dir)
+}
+fn autosave_path() -> Option<PathBuf> {
+    Some(data_dir()?.join("autosave.offcut"))
 }
 fn forget_autosave() {
     if let Some(p) = autosave_path() {
