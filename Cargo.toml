@@ -1,0 +1,24 @@
+[package]
+name = "offcut"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ab_glyph = "0.2.32"
+cpal = "0.18.2"
+eframe = { version = "0.38.0", default-features = false, features = ["wgpu", "default_fonts"] }
+pollster = "1.0.3"
+rfd = "0.18.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+ttf-parser = "0.25.1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Frames are pushed around by dependencies even in debug builds.
+[profile.dev.package."*"]
+opt-level = 2
