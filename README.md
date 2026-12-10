@@ -10,8 +10,11 @@ A small, fast video editor in Rust. One 11 MB program, no account, no cloud, no 
 - Keyframes for position, size, rotation, opacity and volume
 - Text with any installed font, outline and shadow
 - Transitions: crossfade, dip to black, wipe, slide, zoom
-- Colour, blur, vignette, grain, colour split, crop, round corners, blend modes and green screen
-- Speed from 0.05× to 100×, fades, mixed sound
+- Colour, blur, vignette, grain, colour split, crop, round corners, masks, blend modes and green screen
+- Speed from 0.05× to 100×, or a curve that changes along the clip
+- Reverse and stabilize
+- Captions from an SRT file: drop it on the window
+- Fades and mixed sound
 - Beat marks: finds a song's beats so cuts snap to them
 - Landscape, portrait and square, up to 4K and 60 fps
 - H.264 and H.265 export, on the graphics card where there is one
@@ -48,7 +51,7 @@ Project files are plain JSON.
 cargo test
 ```
 
-The export test makes real videos and checks the result pixel by pixel, so it needs FFmpeg and a graphics card.
+The export tests make real videos and check the pixels and the sound, so they need FFmpeg and a graphics card.
 
 Debug builds can drive themselves, which is how the window gets tested. Put steps in a file (`src/robot.rs` lists them)
 and point `OFFCUT_ROBOT` at it:
