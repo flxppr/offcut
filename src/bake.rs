@@ -34,6 +34,23 @@ pub fn run(m: &Media, from: f64, len: f64, what: Bake, dir: &Path) -> Result<Pat
     result.map(|()| out)
 }
 
+/// One picture out of a video.
+pub fn still(m: &Media, at: f64, dir: &Path) -> Result<PathBuf, String> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = dir.join(stamp.to_string());
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stem = m.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let out = dir.join(format!("{stem} frozen.png"));
+    let mut c = command("ffmpeg");
+    c.args(["-y", "-v", "error", "-ss", &format!("{:.6}", at.min(m.duration - 0.1).max(0.0)), "-i"]).arg(&m.path);
+    if m.assume_bt709 {
+        c.args(["-vf", "scale=in_color_matrix=bt709"]);
+    }
+    c.args(["-frames:v", "1"]).arg(&out);
+    go(c)?;
+    out.exists().then_some(out).ok_or_else(|| "there is no picture there".into())
+}
+
 fn go(mut c: Command) -> Result<(), String> {
     let out = c.output().map_err(|e| format!("could not run ffmpeg: {e}"))?;
     if out.status.success() {

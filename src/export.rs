@@ -2,6 +2,7 @@
 use crate::audio;
 use crate::ffmpeg::command;
 use crate::model::Project;
+use std::process::Command;
 use crate::render::{Compositor, Snapshot};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -57,27 +58,29 @@ pub fn run(p: &Project, s: &Settings, comp: &mut Compositor, progress: &Progress
         return Err("that would overwrite a file the project uses".into());
     }
     progress.total.store(frames, Ordering::Relaxed);
+    let kind = s.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if kind == "mp3" {
+        return sound_only(p, &s.path, progress);
+    }
+    let gif = kind == "gif";
     let (w, h) = (s.width & !1, s.height & !1);
     let mut c = command("ffmpeg");
     c.args(["-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "nv12", "-s", &format!("{w}x{h}"), "-r", &p.fps.to_string(), "-i", "pipe:0"]);
-    let filter = audio::write_filter(&audio::mix(p, 0.0, 1, &mut c)).map_err(|e| e.to_string())?;
-    c.arg("-/filter_complex").arg(&filter);
-    let q = s.quality.to_string();
-    c.args(["-map", "0:v", "-map", "[mix]", "-vf", "format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709", "-c:v", &s.encoder]);
-    match s.encoder.as_str() {
-        "h264_amf" => c.args(["-rc", "cqp", "-qp_i", &q, "-qp_p", &q, "-quality", "quality"]),
-        "h264_nvenc" => c.args(["-rc", "vbr", "-cq", &q, "-preset", "p5"]),
-        "h264_qsv" => c.args(["-global_quality", &q]),
-        "h264_videotoolbox" => c.args(["-q:v", &(100 - s.quality * 2).to_string()]),
-        _ => c.args(["-crf", &q, "-preset", "medium"]),
+    // A GIF has no sound, but one palette of its own.
+    let graph = if gif {
+        format!("[0:v]setparams=range=tv:colorspace=bt709,fps={},split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a[out]", p.fps.min(20))
+    } else {
+        audio::mix(p, 0.0, 1, &mut c)
     };
-    if s.encoder == "libx265" {
-        c.args(["-tag:v", "hvc1"]); // or Apple players refuse it
+    let filter = audio::write_filter(&graph).map_err(|e| e.to_string())?;
+    c.arg("-/filter_complex").arg(&filter);
+    if gif {
+        c.args(["-map", "[out]"]);
+    } else {
+        encode(&mut c, s, frames as f64 / p.fps as f64);
     }
-    c.args(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]);
-    c.args(["-c:a", "aac", "-b:a", "256k", "-t", &format!("{:.6}", frames as f64 / p.fps as f64), "-movflags", "+faststart"]);
     // Only a finished export gets the real name.
-    let part = s.path.with_extension("part.mp4");
+    let part = s.path.with_extension(if gif { "part.gif" } else { "part.mp4" });
     let mut child = c
         .arg(&part)
         .stdin(Stdio::piped())
@@ -143,6 +146,48 @@ pub fn run(p: &Project, s: &Settings, comp: &mut Compositor, progress: &Progress
         std::fs::remove_file(&part).ok();
     }
     result
+}
+
+fn encode(c: &mut Command, s: &Settings, secs: f64) {
+    let q = s.quality.to_string();
+    c.args(["-map", "0:v", "-map", "[mix]", "-vf", "format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709", "-c:v", &s.encoder]);
+    match s.encoder.as_str() {
+        "h264_amf" => c.args(["-rc", "cqp", "-qp_i", &q, "-qp_p", &q, "-quality", "quality"]),
+        "h264_nvenc" => c.args(["-rc", "vbr", "-cq", &q, "-preset", "p5"]),
+        "h264_qsv" => c.args(["-global_quality", &q]),
+        "h264_videotoolbox" => c.args(["-q:v", &(100 - s.quality * 2).to_string()]),
+        _ => c.args(["-crf", &q, "-preset", "medium"]),
+    };
+    if s.encoder == "libx265" {
+        c.args(["-tag:v", "hvc1"]); // or Apple players refuse it
+    }
+    c.args(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]);
+    c.args(["-c:a", "aac", "-b:a", "256k", "-t", &format!("{secs:.6}"), "-movflags", "+faststart"]);
+}
+
+fn sound_only(p: &Project, path: &Path, progress: &Progress) -> Result<(), String> {
+    let mut c = command("ffmpeg");
+    c.args(["-y", "-v", "error"]);
+    let filter = audio::write_filter(&audio::mix(p, 0.0, 0, &mut c)).map_err(|e| e.to_string())?;
+    c.arg("-/filter_complex").arg(&filter);
+    c.args(["-map", "[mix]", "-t", &format!("{:.6}", p.duration()), "-c:a", "libmp3lame", "-q:a", "1"]).arg(path);
+    let out = c.output().map_err(|e| format!("could not run ffmpeg: {e}"));
+    std::fs::remove_file(&filter).ok();
+    let out = out?;
+    progress.done.store(progress.total.load(Ordering::Relaxed), Ordering::Relaxed);
+    if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("ffmpeg failed").into()) }
+}
+
+/// Saves one frame as a picture.
+pub fn still(p: &Project, t: f64, path: &Path, comp: &mut Compositor) -> Result<(), String> {
+    let (w, h) = (p.width & !1, p.height & !1);
+    comp.render(p, t, w, h, true);
+    let data = comp.snapshot()?.read()?;
+    let mut c = command("ffmpeg");
+    c.args(["-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "nv12", "-color_range", "tv", "-colorspace", "bt709", "-s", &format!("{w}x{h}"), "-i", "pipe:0"]);
+    let mut child = c.args(["-vf", "scale=in_color_matrix=bt709:in_range=tv", "-frames:v", "1"]).arg(path).stdin(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    child.stdin.take().unwrap().write_all(&data).map_err(|e| e.to_string())?;
+    if child.wait().is_ok_and(|s| s.success()) { Ok(()) } else { Err("could not write the picture".into()) }
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -306,6 +351,123 @@ mod tests {
         assert!(loud(0.2, 1.8) && !loud(2.2, 3.5));
         let s = bake::run(&m, 0.0, 2.0, Bake::Steady, &dir.join("made")).unwrap();
         assert!((probe(&s, 3).unwrap().duration - 2.0).abs() < 0.15);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The average colour of the picture in each ninth of the frame, as NV12 brightness.
+    fn ninths(comp: &mut Compositor, p: &Project, t: f64) -> [f64; 9] {
+        comp.render(p, t, 192, 108, true);
+        let data = comp.snapshot().unwrap().read().unwrap();
+        std::array::from_fn(|i| {
+            let (cx, cy) = (i % 3, i / 3);
+            let sum: u64 = (0..36).flat_map(|y| (0..64).map(move |x| (x, y))).map(|(x, y)| data[(cy * 36 + y) * 192 + cx * 64 + x] as u64).sum();
+            sum as f64 / (36.0 * 64.0)
+        })
+    }
+    fn differ(a: [f64; 9], b: [f64; 9]) -> f64 {
+        a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max)
+    }
+    fn still_life() -> Project {
+        let mut p = Project { width: 192, height: 108, ..Default::default() };
+        p.tracks[0].insert(Clip::new(1, Source::Sample(0), 0.0, 4.0));
+        p
+    }
+
+    #[test]
+    fn every_filter_and_effect_does_something() {
+        let mut comp = Compositor::headless().unwrap();
+        let mut p = still_life();
+        let plain = ninths(&mut comp, &p, 1.3);
+        assert!(plain.iter().all(|v| *v > 20.0));
+        for (name, _) in crate::presets::FILTERS {
+            p.clip_mut(1).unwrap().look = Look { filter: Some(Filter { name: name.into(), amount: 1.0 }), ..Default::default() };
+            let d = differ(plain, ninths(&mut comp, &p, 1.3));
+            assert!(d > 0.4, "{name} changes the picture by {d}");
+        }
+        for kind in EffectKind::ALL {
+            p.clip_mut(1).unwrap().look = Look { effects: vec![Effect { kind: *kind, amount: 0.8, speed: 1.0 }], ..Default::default() };
+            // Some come and go.
+            let d = (0..12).map(|i| differ(plain, ninths(&mut comp, &p, 0.5 + i as f64 * 0.21))).fold(0.0, f64::max);
+            assert!(d > 0.25, "{kind:?} changes the picture by {d}");
+            let seen = ninths(&mut comp, &p, 1.3);
+            assert!(seen.iter().any(|v| *v > 24.0), "{kind:?} leaves the picture black");
+        }
+    }
+
+    #[test]
+    fn transitions_start_at_one_picture_and_end_at_the_other() {
+        let mut comp = Compositor::headless().unwrap();
+        let mut p = still_life();
+        p.tracks[0].insert(Clip::new(2, Source::Sample(1), 4.0, 4.0));
+        let (a, b) = (ninths(&mut comp, &p, 3.9), ninths(&mut comp, &p, 7.0));
+        for kind in TransitionKind::ALL {
+            p.clip_mut(2).unwrap().transition = Some(Transition { kind: *kind, dur: 1.0 });
+            let start = differ(a, ninths(&mut comp, &p, 4.001));
+            let end = differ(b, ninths(&mut comp, &p, 5.0));
+            let mid = ninths(&mut comp, &p, 4.45);
+            assert!(start < 4.0, "{kind:?} starts {start} away from the first picture");
+            assert!(end < 1.0, "{kind:?} ends {end} away from the second picture");
+            // A strobe is always fully one or the other.
+            let between = differ(a, mid) > 1.0 && differ(b, mid) > 1.0;
+            assert!(between || *kind == TransitionKind::Strobe, "{kind:?} does nothing");
+        }
+    }
+
+    #[test]
+    fn animations_end_at_rest() {
+        let mut comp = Compositor::headless().unwrap();
+        let mut p = still_life();
+        p.clip_mut(1).unwrap().scale.base = 0.5;
+        let plain = ninths(&mut comp, &p, 2.0);
+        for kind in MotionKind::ALL {
+            let m = Some(Motion { kind: *kind, dur: 1.0 });
+            (p.clip_mut(1).unwrap().enter, p.clip_mut(1).unwrap().leave) = (m, m);
+            assert!(differ(plain, ninths(&mut comp, &p, 2.0)) < 0.5, "{kind:?} does not come to rest");
+            // Typing only means something for text.
+            if *kind != MotionKind::Type {
+                assert!(differ(plain, ninths(&mut comp, &p, 0.1)) > 1.0, "{kind:?} does nothing going in");
+                assert!(differ(plain, ninths(&mut comp, &p, 3.9)) > 1.0, "{kind:?} does nothing going out");
+            }
+        }
+    }
+
+    #[test]
+    fn adjustments_stickers_and_backgrounds_show() {
+        let mut comp = Compositor::headless().unwrap();
+        let mut p = still_life();
+        let plain = ninths(&mut comp, &p, 1.0);
+        let mut c = Clip::new(2, Source::Adjust, 0.0, 4.0);
+        c.look.brightness = -1.0;
+        p.tracks[1].insert(c);
+        let dark = ninths(&mut comp, &p, 1.0);
+        assert!(plain.iter().zip(dark).all(|(a, b)| b < a - 10.0), "an adjustment layer darkens everything behind it");
+        // In front of the adjustment, so untouched by it.
+        p.tracks.push(Track::new(TrackKind::Video));
+        p.tracks[3].insert(Clip::new(3, Source::Fill(Fill { top: [255; 4], bottom: [255; 4], aspect: Some(1.0) }), 0.0, 4.0));
+        assert!(ninths(&mut comp, &p, 1.0)[4] > dark[4] + 60.0);
+        p.tracks[3].clips.clear();
+        p.tracks[3].insert(Clip::new(4, Source::Sticker("\u{1F602}".into()), 0.0, 4.0));
+        assert!(ninths(&mut comp, &p, 1.0)[4] > dark[4] + 15.0, "the emoji shows");
+        let empty = Project { width: 192, height: 108, background: [255; 3], ..Default::default() };
+        assert!(ninths(&mut comp, &empty, 0.0).iter().all(|v| *v > 225.0));
+    }
+
+    #[test]
+    fn blurred_background_gif_and_sound_files() {
+        let dir = scratch("kinds");
+        let mut p = Project { width: 180, height: 320, background_blur: true, ..Default::default() };
+        p.media = vec![probe(&turning(&dir), 1).unwrap()];
+        p.tracks[0].insert(Clip::new(2, Source::Media(1), 0.0, 5.0));
+        let png = dir.join("still.png");
+        still(&p, 4.5, &png, &mut Compositor::headless().unwrap()).unwrap();
+        let top = pixel(&png, 0.0, 90, 20)[0];
+        assert!((120..250).contains(&top), "above a white picture there is a dimmer copy of it, not {top}");
+        for name in ["out.gif", "out.mp3"] {
+            let s = Settings { path: dir.join(name), width: 90, height: 160, encoder: "libx264".into(), quality: 20 };
+            run(&p, &s, &mut Compositor::headless().unwrap(), &Default::default()).unwrap();
+            let m = probe(&s.path, 9).unwrap();
+            assert!((m.duration - 5.0).abs() < 0.2, "{name} lasts {}", m.duration);
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }
