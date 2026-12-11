@@ -20,6 +20,8 @@ pub struct View {
     pub snap: bool,
     scroll_y: f32,
     drag: Option<Drag>,
+    /// What was right-clicked: a clip, and maybe its keyframes at this second.
+    menu: Option<(u64, Option<f64>)>,
 }
 impl View {
     pub fn fit(&mut self, secs: f64) {
@@ -29,7 +31,7 @@ impl View {
 }
 impl Default for View {
     fn default() -> Self {
-        Self { zoom: 60.0, left: 0.0, lanes: Rect::NOTHING, snap: true, scroll_y: 0.0, drag: None }
+        Self { zoom: 60.0, left: 0.0, lanes: Rect::NOTHING, snap: true, scroll_y: 0.0, drag: None, menu: None }
     }
 }
 
@@ -52,6 +54,8 @@ enum What {
     Right(u64),
     /// The keyframes of a clip at this second of it.
     Key(u64, f64),
+    /// The end of the transition a clip starts with.
+    Cross(u64),
     Box(Pos2),
 }
 
@@ -139,6 +143,11 @@ fn wheel(app: &mut App, ui: &egui::Ui, r: &egui::Response, lanes: Rect) {
     }
 }
 
+/// Where the handle of a transition is. Always clear of the button on the cut.
+fn cross_end(app: &App, c: &Clip, t: &Transition) -> f32 {
+    to_x(app, c.start + t.dur).max(to_x(app, c.start) + 14.0)
+}
+
 /// The clip at a point, and which part of it.
 fn hit(app: &App, rows: &[(usize, f32, f32)], pos: Pos2) -> Option<(u64, usize, What)> {
     let i = row_at(rows, pos.y)?;
@@ -152,7 +161,9 @@ fn hit(app: &App, rows: &[(usize, f32, f32)], pos: Pos2) -> Option<(u64, usize, 
     let grip = REACH.min((b - a) / 4.0);
     let bottom = rows.iter().find(|r| r.0 == i).map_or(0.0, |r| r.1 + r.2);
     let key = c.key_times().into_iter().find(|t| (to_x(app, c.start + t) - pos.x).abs() <= 6.0 && (bottom - KEY_UP - pos.y).abs() <= 6.0);
+    let cross = c.transition.is_some_and(|x| (cross_end(app, c, &x) - pos.x).abs() <= 5.0) && pos.y < bottom - 12.0;
     let what = match pos.x {
+        _ if cross => What::Cross(c.id),
         _ if key.is_some() => What::Key(c.id, key.unwrap()),
         x if x < a + grip => What::Left(c.id),
         x if x > b - grip => What::Right(c.id),
@@ -167,10 +178,23 @@ fn interact(app: &mut App, ui: &egui::Ui, r: &egui::Response, lanes: Rect, rows:
         match hit(app, rows, pos) {
             _ if app.view.drag.is_none() && cut_at(app, rows, pos).is_some() => ui.ctx().set_cursor_icon(CursorIcon::PointingHand),
             Some((_, _, What::Key(..))) => ui.ctx().set_cursor_icon(CursorIcon::PointingHand),
-            Some((_, _, What::Left(_) | What::Right(_))) => ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal),
+            Some((_, _, What::Left(_) | What::Right(_) | What::Cross(_))) => ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal),
             Some(_) if app.view.drag.is_some() => ui.ctx().set_cursor_icon(CursorIcon::Grabbing),
             _ => {}
         }
+    }
+    if r.secondary_clicked()
+        && let Some(pos) = r.interact_pointer_pos()
+    {
+        app.view.menu = hit(app, rows, pos).filter(|_| pos.y > lanes.top()).map(|(id, _, what)| (id, if let What::Key(_, t) = what { Some(t) } else { None }));
+        if let Some((id, _)) = app.view.menu
+            && !app.selection.contains(&id)
+        {
+            app.selection = vec![id];
+        }
+    }
+    if let Some((id, key)) = app.view.menu {
+        r.context_menu(|ui| menu(app, ui, id, key));
     }
     let press = ui.input(|i| i.pointer.press_origin());
     if r.clicked()
@@ -235,6 +259,34 @@ fn interact(app: &mut App, ui: &egui::Ui, r: &egui::Response, lanes: Rect, rows:
     }
 }
 
+/// What a right click on a clip, or on its keyframes, offers.
+fn menu(app: &mut App, ui: &mut egui::Ui, id: u64, key: Option<f64>) {
+    let tol = app.project.frame() / 2.0;
+    let Some(c) = app.project.clip_mut(id) else { return };
+    if let Some(t) = key {
+        for e in Ease::ALL {
+            if ui.button(crate::inspector::ease_name(e)).clicked() {
+                c.set_ease(t, e, tol);
+            }
+        }
+        ui.separator();
+        if ui.button("Remove keyframe").clicked() {
+            c.remove_keys(t, tol);
+        }
+        return;
+    }
+    if ui.add_enabled(c.transition.is_some(), egui::Button::new("Remove transition")).clicked() {
+        app.project.set_transition(id, None);
+    }
+    ui.separator();
+    if ui.button("Delete").clicked() {
+        app.delete(false);
+    }
+    if ui.button("Delete and close the gap").clicked() {
+        app.delete(true);
+    }
+}
+
 /// Moves `t` to something worth lining up with, if that is close enough.
 fn snap(app: &App, t: f64, ignore: &[u64]) -> Option<f64> {
     let clips = app.project.tracks.iter().flat_map(|t| &t.clips);
@@ -295,6 +347,12 @@ fn drag(app: &mut App, d: &mut Drag, pos: Pos2, rows: &[(usize, f32, f32)], free
             let to = app.project.snap(t - c.start).clamp(0.0, c.dur);
             c.move_keys(from, to, app.project.frame() / 2.0);
             *app.project.clip_mut(id).unwrap() = c;
+        }
+        What::Cross(id) => {
+            let Some(old) = d.before.clip(id).and_then(|c| c.transition) else { return };
+            let mut p = d.before.clone();
+            p.set_transition(id, Some(Transition { dur: (old.dur + t - d.from).max(p.frame()), ..old }));
+            app.project.tracks = p.tracks;
         }
         What::Move => move_clips(app, d, t, pos, rows, free),
     }
@@ -475,6 +533,11 @@ fn clip(app: &App, ui: &egui::Ui, lanes: Rect, rect: Rect, tr: &Track, c: &Clip)
         let x = to_x(app, c.start + tn.dur);
         let pts = vec![rect.left_top(), pos2(x, rect.top()), rect.left_bottom()];
         p.add(egui::Shape::convex_polygon(pts, ACCENT.gamma_multiply(0.35), Stroke::NONE));
+        let x = cross_end(app, c, &tn);
+        p.vline(x, rect.top() + 3.0..=rect.top() + 14.0, Stroke::new(3.0, ACCENT));
+        if app.view.drag.as_ref().is_some_and(|d| d.what == What::Cross(c.id)) {
+            p.text(pos2(x + 6.0, rect.top() + 16.0), Align2::LEFT_TOP, format!("{:.2}s", tn.dur), FontId::proportional(12.0), Color32::WHITE);
+        }
     }
     let fade = Stroke::new(1.0, Color32::from_white_alpha(150));
     if c.fade_in > 0.0 {

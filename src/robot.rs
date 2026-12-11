@@ -1,7 +1,7 @@
 //! Debug builds only: uses the editor by itself, so it can be tested without touching the mouse.
 //!
 //! `OFFCUT_ROBOT` names a file with one step per line:
-//! `wait MS`, `click X Y`, `double X Y`, `drag X Y X Y`, `key [ctrl+][shift+][alt+]NAME`, `type TEXT`, `shot FILE.png`, `import FILE` (as if dropped on the window), `export FILE.mp4`, `stats`, `quit`.
+//! `wait MS`, `click X Y`, `right X Y`, `double X Y`, `drag X Y X Y`, `key [ctrl+][shift+][alt+]NAME`, `type TEXT`, `shot FILE.png`, `import FILE` (as if dropped on the window), `export FILE.mp4`, `stats`, `quit`.
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, RawInput, pos2};
 use std::collections::VecDeque;
 use std::sync::{LazyLock, Mutex};
@@ -32,6 +32,10 @@ fn parse(line: &str) -> Vec<Do> {
     match cmd {
         "wait" => vec![Do::Wait(n[0] as u64)],
         "click" => click(n[0], n[1]),
+        "right" => {
+            let press = |pressed| Event::PointerButton { pos: pos2(n[0], n[1]), button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+            vec![go(vec![mv(n[0], n[1])]), go(vec![press(true)]), go(vec![press(false)])]
+        }
         "double" => [click(n[0], n[1]), click(n[0], n[1])].into_iter().flatten().collect(),
         "drag" => {
             let mut v = vec![go(vec![mv(n[0], n[1])]), go(vec![button(n[0], n[1], true)])];
