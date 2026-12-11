@@ -35,6 +35,8 @@ pub struct Sketch {
 enum Msg {
     /// A file, and whether it goes on the timeline straight away.
     Media(Media, bool),
+    /// A file to put into this clip.
+    Swap(u64, Result<Media, String>),
     Thumb(PathBuf, f64, Vec<u8>),
     Peaks(PathBuf, Vec<u8>),
     Beats(u64, Vec<f64>),
@@ -96,6 +98,8 @@ pub struct App {
     pub playing: bool,
     player: Player,
     pub selection: Vec<u64>,
+    /// The clip whose look was copied.
+    pub style: Option<Clip>,
     pub view: timeline::View,
     preview_height: u32,
     comp: Compositor,
@@ -162,6 +166,7 @@ impl App {
             playing: false,
             player: Player::new(),
             selection: vec![],
+            style: None,
             view: Default::default(),
             preview_height: 540,
             comp: Compositor::new(gpu.device.clone(), gpu.queue.clone()),
@@ -348,6 +353,27 @@ impl App {
             self.busy += 1;
             self.jobs.send(Job::Bake(clip, m.clone(), c.src_in, c.speed.travelled(c.dur), what)).ok();
             self.say(if what == Bake::Reverse { "Reversing…" } else { "Stabilizing…" });
+        }
+    }
+    /// Asks for a file to show in a clip instead of what is there.
+    pub fn swap(&mut self, id: u64, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new().pick_file() else { return };
+        self.busy += 1;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            tx.send(Msg::Swap(id, ffmpeg::probe(&path, 0))).ok();
+            ctx.request_repaint();
+        });
+    }
+    /// Gives the selected clips the look that was copied.
+    pub fn paste_style(&mut self) {
+        let Some(from) = self.style.clone() else { return };
+        for id in self.selection.clone() {
+            if !self.locked(id)
+                && let Some(c) = self.project.clip_mut(id)
+            {
+                c.dress_like(&from);
+            }
         }
     }
     /// Makes a clip move along with what is behind it.
@@ -743,6 +769,21 @@ impl App {
                         self.drop_at = self.place_media(id, self.drop_at, None);
                     }
                 }
+                Msg::Swap(id, r) => {
+                    self.busy -= 1;
+                    match r {
+                        Ok(mut m) => {
+                            let known = self.project.media.iter().find(|x| x.path == m.path).map(|x| x.id);
+                            m.id = known.unwrap_or_else(|| self.project.new_id());
+                            if known.is_none() {
+                                self.project.media.push(m.clone());
+                                self.examine(m.clone());
+                            }
+                            self.project.replace(id, m.id);
+                        }
+                        Err(e) => self.say(e),
+                    }
+                }
                 Msg::Thumb(path, t, data) => {
                     let img = egui::ColorImage::from_rgba_unmultiplied([THUMB.0 as usize, THUMB.1 as usize], &data);
                     let tex = ctx.load_texture("thumb", img, Default::default());
@@ -936,7 +977,7 @@ impl App {
         };
         all.into_iter().filter(|id| !self.locked(*id)).collect()
     }
-    fn split(&mut self) {
+    pub fn split(&mut self) {
         let t = self.project.snap(self.playhead);
         let new: Vec<u64> = self.targets().into_iter().filter_map(|id| self.project.split(id, t)).collect();
         if !self.selection.is_empty() && !new.is_empty() {

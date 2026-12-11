@@ -275,8 +275,35 @@ fn menu(app: &mut App, ui: &mut egui::Ui, id: u64, key: Option<f64>) {
         }
         return;
     }
-    if ui.add_enabled(c.transition.is_some(), egui::Button::new("Remove transition")).clicked() {
+    let (copy, crossing, showing) = (c.clone(), c.transition.is_some(), c.source.clone());
+    if ui.button("Split at the playhead").clicked() {
+        app.split();
+    }
+    if ui.add_enabled(crossing, egui::Button::new("Remove transition")).clicked() {
         app.project.set_transition(id, None);
+    }
+    ui.separator();
+    if let Source::Media(old) = showing {
+        let kind = |p: &Project, id| p.media(id).map(|m| m.kind == MediaKind::Audio);
+        ui.menu_button("Replace with", |ui| {
+            let others: Vec<(u64, String)> = app.project.media.iter().filter(|m| m.id != old && kind(&app.project, m.id) == kind(&app.project, old)).map(|m| (m.id, m.name())).collect();
+            for (new, name) in others {
+                if ui.button(name).clicked() {
+                    app.project.replace(id, new);
+                    ui.close();
+                }
+            }
+            if ui.button("Another file…").clicked() {
+                app.swap(id, &ui.ctx().clone());
+                ui.close();
+            }
+        });
+    }
+    if ui.button("Copy look").clicked() {
+        app.style = Some(copy);
+    }
+    if ui.add_enabled(app.style.is_some(), egui::Button::new("Paste look")).clicked() {
+        app.paste_style();
     }
     ui.separator();
     if ui.button("Delete").clicked() {

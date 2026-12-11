@@ -744,6 +744,18 @@ impl Clip {
             a.keys.splice(i..i, path.iter().map(|p| Key { t: p.0, v: from + pick(p) - pick(first), ease: Ease::Linear }));
         }
     }
+    /// Takes over how another clip looks and moves, but not what it shows or how long.
+    pub fn dress_like(&mut self, other: &Clip) {
+        self.look = other.look.clone();
+        self.look_keys = other.look_keys.clone();
+        (self.enter, self.leave, self.cycle) = (other.enter, other.leave, other.cycle);
+        for (to, from) in self.anims_mut().into_iter().zip(other.clone().anims_mut()).skip(1) {
+            *to = from.clone();
+        }
+        if let (Source::Text(to), Source::Text(from)) = (&mut self.source, &other.source) {
+            *to = Text { content: std::mem::take(&mut to.content), ..from.clone() };
+        }
+    }
     /// Stops moving, and stays as it is at `t`.
     pub fn settle_at(&mut self, t: f64) {
         self.look = self.look_at(t);
@@ -1004,6 +1016,17 @@ impl Project {
             }
         }
         self.tracks[ti].clips[ci].transition = Some(t);
+    }
+    /// Shows another file in a clip, and keeps everything that was done to it.
+    pub fn replace(&mut self, id: u64, media: u64) {
+        let Some(mut c) = self.clip(id).cloned() else { return };
+        c.source = Source::Media(media);
+        c.src_in = 0.0;
+        c.beats.clear();
+        // A shorter file makes a shorter clip.
+        let most = (self.max_dur(&c) / self.frame() + 1e-6).floor() * self.frame();
+        c.dur = c.dur.min(most).max(self.frame());
+        *self.clip_mut(id).unwrap() = c;
     }
     /// Removes a clip. `ripple` pulls everything after it on the track to the left.
     pub fn delete(&mut self, id: u64, ripple: bool) {
@@ -1412,6 +1435,24 @@ mod tests {
         let mut speed = Anim::new(1.0);
         speed.keys = vec![Key { t: 0.0, v: 4.0, ease: Ease::Spring }, Key { t: 1.0, v: 0.1, ease: Ease::Spring }];
         assert!(speed.pieces(0.0, 2.0).iter().all(|p| p.speed > 0.0));
+    }
+
+    #[test]
+    fn replacing_and_copying_keep_the_rest() {
+        let mut p = project();
+        p.media.push(Media { id: 9, duration: 2.5, ..p.media[0].clone() });
+        let c = p.clip_mut(2).unwrap();
+        c.look.brightness = 0.5;
+        c.x.put_key(1.0, 0.3, 0.01);
+        c.src_in = 3.0;
+        p.replace(2, 9);
+        let c = p.clip(2).unwrap().clone();
+        assert_eq!((&c.source, c.src_in, c.dur, c.look.brightness, c.x.keys.len()), (&Source::Media(9), 0.0, 2.5, 0.5, 1));
+        let mut other = Clip::new(7, Source::Media(1), 6.0, 3.0);
+        other.speed.base = 2.0;
+        other.dress_like(&c);
+        assert_eq!((other.start, other.dur, other.speed.base, other.look.brightness, other.x.keys.len()), (6.0, 3.0, 2.0, 0.5, 1));
+        assert_eq!(other.source, Source::Media(1));
     }
 
     #[test]
