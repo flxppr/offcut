@@ -15,6 +15,7 @@ A small, fast video editor in Rust. One 11 MB program, no account, no cloud, no 
 - **Keyframes:** press K, move the playhead, change something; for place, size, sound, speed, effects, filters, colours, crop and masks. Drag the diamonds to retime them, right-click them to copy them or for bounce and spring, or draw the curve yourself. Motion blur smears whatever moves
 - **Animation:** ways in, ways out and loops for anything on screen
 - **Text:** 18 styles with glow, outline, shading and boxes, any installed font, curved text, typewriter, word by word, karaoke, SRT captions in and out
+- **Auto captions:** transcribe the speech on the timeline into timed, restyleable text, on your own machine (needs Python with `faster-whisper`)
 - **Stickers:** emoji in colour, shapes and backgrounds
 - **Sound:** 20 sound effects, 11 voice changers, noise removal, loudness, recording, fades and volume you drag on the timeline, music that gets out of the way, beat marks, and cutting a clip on every beat
 - **Speed:** from 0.05× to 100×, with ready-made curves, ones you draw, and smooth slow motion
@@ -26,7 +27,7 @@ Every tile in the library is drawn by the code that draws your video. Point at o
 
 ## Run it
 
-You need [Rust](https://rustup.rs) 1.95 or newer and [FFmpeg](https://ffmpeg.org) 7 or newer (`winget install ffmpeg`).
+You need [Rust](https://rustup.rs) 1.95 or newer and [FFmpeg](https://ffmpeg.org) 7 or newer (`winget install ffmpeg`). Auto captions additionally needs Python with [`faster-whisper`](https://github.com/SYSTRAN/faster-whisper) (`pip install faster-whisper`); everything else works without it.
 
 ```sh
 cargo run --release

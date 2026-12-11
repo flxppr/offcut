@@ -446,7 +446,10 @@ fn page(app: &mut App, ui: &mut egui::Ui, g: &mut Gallery) -> Option<Pick> {
             picked
         }
         Tab::Captions => {
-            hint(ui, "Bring in a caption file. Each line becomes a text you can move and restyle.");
+            hint(ui, "Transcribe the speech on the timeline, or bring in a caption file. Each line becomes a text you can move and restyle.");
+            if ui.add(egui::Button::new(egui::RichText::new("Auto captions").color(crate::app::INK())).fill(ACCENT())).on_hover_text("Transcribe the speech on the timeline").clicked() {
+                app.auto_captions(ui.ctx());
+            }
             if ui.button("Import file (SRT)").clicked()
                 && let Some(f) = rfd::FileDialog::new().add_filter("Captions", &["srt"]).pick_file()
             {

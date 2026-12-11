@@ -11,6 +11,7 @@ use crate::model::*;
 use crate::presets;
 use crate::render::{Compositor, layer_size};
 use crate::sounds::{self, Recorder};
+use crate::transcribe;
 use crate::{inspector, text, timeline, track};
 use eframe::egui::{self, Align2, Color32, FontId, Key as K, Modifiers, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use std::collections::HashMap;
@@ -91,6 +92,8 @@ enum Msg {
     Frozen(u64, f64, Result<Media, String>),
     /// Where what is behind this clip went. The clip started at this second.
     Followed(u64, f64, Result<track::Path, String>),
+    /// Lines transcribed from the project's audio, or why it could not be done.
+    Captioned(Result<Vec<(f64, f64, String)>, String>),
     Encoders(Vec<(&'static str, &'static str)>),
     Exported(Result<PathBuf, String>),
     /// A CapCut project, and what it had that could not be brought over.
@@ -555,10 +558,15 @@ impl App {
         if lines.is_empty() {
             return self.say(format!("No captions found in {}", file.display()));
         }
+        let n = self.place_captions(lines);
+        self.say(format!("Added {n} captions"));
+    }
+    /// Lays (start, end, text) lines out as texts on a track of their own; returns how many.
+    fn place_captions(&mut self, lines: Vec<(f64, f64, String)>) -> usize {
         let mut track = Track::new(TrackKind::Video);
         for (start, end, content) in &lines {
             let (start, end) = (self.project.snap(*start), self.project.snap(*end));
-            // Some files have lines that overlap; the next one wins.
+            // Some lines overlap; the next one wins.
             if let Some(last) = track.clips.last_mut()
                 && last.end() > start
             {
@@ -570,8 +578,22 @@ impl App {
             track.clips.push(c);
         }
         track.clips.retain(|c| c.dur > 0.0);
+        let n = track.clips.len();
         self.project.tracks.push(track);
-        self.say(format!("Added {} captions", lines.len()));
+        n
+    }
+    /// Transcribes the project's speech into captions, on a background thread.
+    pub fn auto_captions(&mut self, ctx: &egui::Context) {
+        if self.project.duration() <= 0.0 {
+            return self.say("Add something with sound first.");
+        }
+        self.busy += 1;
+        let (p, tx, ctx) = (self.project.clone(), self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            tx.send(Msg::Captioned(transcribe::captions(&p))).ok();
+            ctx.request_repaint();
+        });
+        self.say("Listening for speech…");
     }
     fn default_font(&self) -> String {
         self.fonts.get().and_then(|f| f.iter().find(|f| f.0 == "Arial Bold").or(f.first())).map(|f| f.1.clone()).unwrap_or_default()
@@ -1090,6 +1112,16 @@ impl App {
                         Some(t) => format!("Followed it up to {}, where it got lost.", clock(t, self.project.fps)),
                         None => "Done. It follows along now.".into(),
                     });
+                }
+                Msg::Captioned(r) => {
+                    self.busy -= 1;
+                    match r {
+                        Ok(lines) => {
+                            let n = self.place_captions(lines);
+                            self.say(format!("Added {n} captions"));
+                        }
+                        Err(e) => self.say(e),
+                    }
                 }
                 Msg::Encoders(e) if e.is_empty() => {}
                 Msg::Encoders(e) => self.encoders = e,

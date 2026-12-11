@@ -19,6 +19,7 @@ mod sounds;
 mod text;
 mod timeline;
 mod track;
+mod transcribe;
 
 use eframe::egui;
 
