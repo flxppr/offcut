@@ -57,6 +57,10 @@ enum What {
     Key(u64, f64),
     /// The end of the transition a clip starts with.
     Cross(u64),
+    FadeIn(u64),
+    FadeOut(u64),
+    /// The line of how loud it is, grabbed at this height.
+    Volume(u64, f32),
     Box(Pos2),
 }
 
@@ -160,6 +164,22 @@ fn cross_end(app: &App, c: &Clip, t: &Transition) -> f32 {
     to_x(app, c.start + t.dur).max(to_x(app, c.start) + 14.0)
 }
 
+/// Where the line is that shows how loud a sound is, over a clip that ends at `bottom`. The middle is as loud as the file.
+fn volume_y(v: f64, bottom: f32) -> f32 {
+    bottom - 1.0 - (v / 2.0).min(1.0) as f32 * LOUD
+}
+const LOUD: f32 = 28.0;
+/// The handles that make a sound fade in and out.
+fn fade_knobs(app: &App, c: &Clip, top: f32) -> [Pos2; 2] {
+    let (a, b) = (to_x(app, c.start), to_x(app, c.end()));
+    let put = |t: f64| pos2(to_x(app, t).clamp(a + 5.0, b - 5.0), top + 19.0);
+    [put(c.start + c.fade_in), put(c.end() - c.fade_out)]
+}
+/// Whether a clip is a sound with room for handles.
+fn has_knobs(app: &App, tr: &Track, c: &Clip) -> bool {
+    tr.kind == TrackKind::Audio && c.dur as f32 * app.view.zoom > 40.0
+}
+
 /// The clip at a point, and which part of it.
 fn hit(app: &App, rows: &[(usize, f32, f32)], pos: Pos2) -> Option<(u64, usize, What)> {
     let i = row_at(rows, pos.y)?;
@@ -174,8 +194,14 @@ fn hit(app: &App, rows: &[(usize, f32, f32)], pos: Pos2) -> Option<(u64, usize, 
     let bottom = rows.iter().find(|r| r.0 == i).map_or(0.0, |r| r.1 + r.2);
     let key = c.key_times().into_iter().find(|t| (to_x(app, c.start + t) - pos.x).abs() <= 6.0 && (bottom - KEY_UP - pos.y).abs() <= 6.0);
     let cross = c.crossing().is_some_and(|x| (cross_end(app, c, &x) - pos.x).abs() <= 5.0) && pos.y < bottom - 12.0;
+    let knobs = has_knobs(app, tr, c).then(|| fade_knobs(app, c, bottom - height(tr)));
+    let on = |k: usize| app.selection.contains(&c.id) && knobs.is_some_and(|all| (all[k] - pos).length() <= 7.0);
+    let line = volume_y(c.volume.at(to_t(app, pos.x) - c.start), bottom);
     let what = match pos.x {
         _ if cross => What::Cross(c.id),
+        _ if on(0) => What::FadeIn(c.id),
+        _ if on(1) => What::FadeOut(c.id),
+        x if knobs.is_some() && key.is_none() && x > a + grip && x < b - grip && (line - pos.y).abs() <= 3.0 => What::Volume(c.id, pos.y),
         _ if key.is_some() => What::Key(c.id, key.unwrap()),
         x if x < a + grip => What::Left(c.id),
         x if x > b - grip => What::Right(c.id),
@@ -190,6 +216,8 @@ fn interact(app: &mut App, ui: &egui::Ui, r: &egui::Response, lanes: Rect, rows:
         match hit(app, rows, pos) {
             _ if app.view.drag.is_none() && cut_at(app, rows, pos).is_some() => ui.ctx().set_cursor_icon(CursorIcon::PointingHand),
             Some((_, _, What::Key(..))) => ui.ctx().set_cursor_icon(CursorIcon::PointingHand),
+            Some((_, _, What::FadeIn(_) | What::FadeOut(_))) => ui.ctx().set_cursor_icon(CursorIcon::PointingHand),
+            Some((_, _, What::Volume(..))) => ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical),
             Some((_, _, What::Left(_) | What::Right(_) | What::Cross(_))) => ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal),
             Some(_) if app.view.drag.is_some() => ui.ctx().set_cursor_icon(CursorIcon::Grabbing),
             _ => {}
@@ -202,7 +230,7 @@ fn interact(app: &mut App, ui: &egui::Ui, r: &egui::Response, lanes: Rect, rows:
         if let Some((id, _)) = app.view.menu
             && !app.selection.contains(&id)
         {
-            app.selection = vec![id];
+            app.selection = app.project.together(id);
         }
     }
     if let Some((id, key)) = app.view.menu {
@@ -222,11 +250,14 @@ fn interact(app: &mut App, ui: &egui::Ui, r: &egui::Response, lanes: Rect, rows:
                 app.selection = vec![id];
                 app.seek(app.project.clip(id).unwrap().start + t);
             }
-            Some((id, _, _)) if shift => match app.selection.iter().position(|s| *s == id) {
-                Some(i) => _ = app.selection.remove(i),
-                None => app.selection.push(id),
-            },
-            Some((id, _, _)) => app.selection = vec![id],
+            Some((id, _, _)) if shift => {
+                let (all, on) = (app.project.together(id), app.selection.contains(&id));
+                app.selection.retain(|s| !all.contains(s));
+                if !on {
+                    app.selection.extend(all);
+                }
+            }
+            Some((id, _, _)) => app.selection = app.project.together(id),
             None => {
                 if pos.y > lanes.top() {
                     app.selection.clear();
@@ -246,7 +277,7 @@ fn interact(app: &mut App, ui: &egui::Ui, r: &egui::Response, lanes: Rect, rows:
                     if !shift {
                         app.selection.clear();
                     }
-                    app.selection.push(id);
+                    app.selection.extend(app.project.together(id));
                 }
                 w
             }
@@ -299,6 +330,12 @@ fn menu(app: &mut App, ui: &mut egui::Ui, id: u64, key: Option<f64>) {
     if ui.button("Cut on the beats").clicked() {
         app.cut_on_beats(id);
     }
+    if ui.add_enabled(app.selection.len() > 1, egui::Button::new("Group")).clicked() {
+        app.project.group(&app.selection, true);
+    }
+    if copy.group > 0 && ui.button("Ungroup").clicked() {
+        app.project.group(&app.project.together(id), false);
+    }
     if ui.add_enabled(crossing, egui::Button::new("Remove transition")).clicked() {
         app.project.set_transition(id, None);
     }
@@ -342,7 +379,8 @@ fn snap(app: &App, t: f64, ignore: &[u64]) -> Option<f64> {
     let clips = app.project.tracks.iter().flat_map(|t| &t.clips);
     let edges = clips.clone().filter(|c| !ignore.contains(&c.id)).flat_map(|c| [c.start, c.end()]);
     let beats = clips.filter(|c| !ignore.contains(&c.id)).flat_map(|c| c.beat_times());
-    let near = edges.chain(beats).chain([0.0, app.playhead]).min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs()))?;
+    let marks = app.project.marks.iter().copied();
+    let near = edges.chain(beats).chain(marks).chain([0.0, app.playhead]).min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs()))?;
     ((near - t).abs() * app.view.zoom as f64 <= REACH as f64).then_some(app.project.snap(near))
 }
 
@@ -366,6 +404,30 @@ fn drag(app: &mut App, d: &mut Drag, pos: Pos2, rows: &[(usize, f32, f32)], free
                     }
                 }
             }
+            for id in app.selection.clone() {
+                let more: Vec<u64> = app.project.together(id).into_iter().filter(|x| !app.selection.contains(x)).collect();
+                app.selection.extend(more);
+            }
+        }
+        What::FadeIn(id) | What::FadeOut(id) => {
+            let t = app.project.snap(t);
+            let Some(c) = app.project.clip_mut(id) else { return };
+            if d.what == What::FadeIn(id) {
+                c.fade_in = (t - c.start).clamp(0.0, (c.dur - c.fade_out).max(0.0));
+            } else {
+                c.fade_out = (c.end() - t).clamp(0.0, (c.dur - c.fade_in).max(0.0));
+            }
+        }
+        What::Volume(id, y) => {
+            let Some(mut a) = d.before.clip(id).map(|c| c.volume.clone()) else { return };
+            let by = ((y - pos.y) / LOUD * 2.0) as f64;
+            let to = |v: f64| {
+                let v = (v + by).clamp(0.0, 4.0);
+                if (v - 1.0).abs() < 0.04 { 1.0 } else { (v * 100.0).round() / 100.0 }
+            };
+            a.base = to(a.base);
+            a.keys.iter_mut().for_each(|k| k.v = to(k.v));
+            app.project.clip_mut(id).unwrap().volume = a;
         }
         What::Left(id) => {
             let Some(c) = d.before.clip(id).cloned() else { return };
@@ -575,6 +637,11 @@ fn ruler(app: &App, p: &egui::Painter, all: Rect, lanes: Rect) {
         p.text(pos2(x + 4.0, all.top() + 3.0), Align2::LEFT_TOP, label, FontId::proportional(11.0), Color32::from_gray(140));
         n += 1.0;
     }
+    for t in &app.project.marks {
+        let at = pos2(to_x(app, *t), all.top() + 13.0);
+        let flag = [(-4.0, -6.0), (4.0, -6.0), (4.0, 1.0), (0.0, 6.0), (-4.0, 1.0)];
+        p.add(egui::Shape::convex_polygon(flag.map(|(x, y)| at + vec2(x, y)).to_vec(), ACCENT, Stroke::NONE));
+    }
 }
 
 fn clip(app: &App, ui: &egui::Ui, lanes: Rect, rect: Rect, tr: &Track, c: &Clip) {
@@ -638,6 +705,22 @@ fn clip(app: &App, ui: &egui::Ui, lanes: Rect, rect: Rect, tr: &Track, c: &Clip)
     }
     if c.fade_out > 0.0 {
         p.line_segment([pos2(to_x(app, c.end() - c.fade_out), rect.top()), rect.right_bottom()], fade);
+    }
+    if has_knobs(app, tr, c) {
+        let line = (0..=(seen.width() / 6.0).ceil() as usize).map(|i| (seen.left() + i as f32 * 6.0).min(seen.right()));
+        let points = line.map(|x| pos2(x, volume_y(c.volume.at(to_t(app, x) - c.start), rect.bottom()))).collect();
+        p.add(egui::Shape::line(points, Stroke::new(1.0, Color32::from_white_alpha(120))));
+        if app.selection.contains(&c.id) {
+            for at in fade_knobs(app, c, rect.top()) {
+                p.circle(at, 4.5, Color32::WHITE, Stroke::new(1.0, Color32::from_black_alpha(160)));
+            }
+        }
+        if let Some(Drag { what: What::Volume(id, _), from, .. }) = app.view.drag
+            && id == c.id
+        {
+            let v = c.volume.at(from - c.start);
+            p.text(pos2(to_x(app, from) + 8.0, volume_y(v, rect.bottom()) - 2.0), Align2::LEFT_BOTTOM, format!("{:.0}%", v * 100.0), FontId::proportional(12.0), Color32::WHITE);
+        }
     }
     let moves = Stroke::new(2.0, ACCENT);
     if let Some(m) = c.enter {
