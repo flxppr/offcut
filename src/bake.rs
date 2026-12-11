@@ -58,6 +58,32 @@ pub fn still(m: &Media, at: f64, dir: &Path) -> Result<PathBuf, String> {
     out.exists().then_some(out).ok_or_else(|| "there is no picture there".into())
 }
 
+/// How loud a stretch of a file is, in LUFS. Nothing when it is silent.
+pub fn loudness(m: &Media, from: f64, len: f64) -> Result<Option<f64>, String> {
+    let mut c = command("ffmpeg");
+    c.args(["-hide_banner", "-nostats", "-ss", &format!("{from:.6}"), "-t", &format!("{len:.6}"), "-i"]).arg(&m.path);
+    let said = heard(c.args(["-vn", "-af", "ebur128=framelog=quiet", "-f", "null", "-"]))?;
+    // The summary comes last.
+    let loud = said.lines().rev().find_map(|l| l.trim().strip_prefix("I:")?.trim().strip_suffix("LUFS")?.trim().parse::<f64>().ok());
+    loud.map(|l| Some(l).filter(|l| *l > -60.0)).ok_or_else(|| "could not tell how loud it is".into())
+}
+
+/// Where a stretch of a video cuts to something else, in file seconds.
+pub fn scenes(m: &Media, from: f64, len: f64) -> Result<Vec<f64>, String> {
+    let mut c = command("ffmpeg");
+    c.args(["-hide_banner", "-nostats", "-ss", &format!("{from:.6}"), "-t", &format!("{len:.6}"), "-i"]).arg(&m.path);
+    let said = heard(c.args(["-an", "-vf", "scale=320:-2,select='gt(scene,0.3)',showinfo", "-f", "null", "-"]))?;
+    let times = said.lines().filter_map(|l| l.split_once("pts_time:")?.1.split_whitespace().next()?.parse::<f64>().ok());
+    Ok(times.map(|t| from + t).collect())
+}
+
+/// What FFmpeg says while it runs.
+fn heard(c: &mut Command) -> Result<String, String> {
+    let out = c.output().map_err(|e| format!("could not run ffmpeg: {e}"))?;
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    if out.status.success() { Ok(said) } else { Err(said.lines().last().unwrap_or("ffmpeg failed").into()) }
+}
+
 fn go(mut c: Command) -> Result<(), String> {
     let out = c.output().map_err(|e| format!("could not run ffmpeg: {e}"))?;
     if out.status.success() {

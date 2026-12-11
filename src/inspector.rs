@@ -85,6 +85,7 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
     let mut find_beats = false;
     let mut follow = false;
     let mut quieten = false;
+    let mut normalize = false;
     let mut bake = None;
     let crossing = c.transition;
     // Everything below changes the look as it is at this moment.
@@ -252,6 +253,7 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
                         }
                     }
                 });
+                normalize = ui.button("Normalize loudness").on_hover_text("Makes it as loud as videos usually are").clicked();
                 quieten = ui.button("Lower under other audio").on_hover_text("For music: turns it down wherever a clip on another track can be heard").clicked();
             });
             fade(ui, &mut c);
@@ -376,6 +378,9 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
     }
     if let Some(what) = bake {
         app.bake(id, what);
+    }
+    if normalize {
+        app.normalize(id, &ui.ctx().clone());
     }
     if quieten {
         app.quieten(id);

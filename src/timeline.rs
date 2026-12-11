@@ -330,6 +330,9 @@ fn menu(app: &mut App, ui: &mut egui::Ui, id: u64, key: Option<f64>) {
     if ui.button("Cut on the beats").clicked() {
         app.cut_on_beats(id);
     }
+    if app.project.media_of(&copy).is_some_and(|m| m.kind == MediaKind::Video) && ui.button("Split scenes").on_hover_text("Finds where the video cuts to something else").clicked() {
+        app.split_scenes(id, &ui.ctx().clone());
+    }
     if ui.add_enabled(app.selection.len() > 1, egui::Button::new("Group")).clicked() {
         app.project.group(&app.selection, true);
     }

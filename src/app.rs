@@ -45,6 +45,10 @@ enum Msg {
     Thumb(PathBuf, f64, Vec<u8>),
     Peaks(PathBuf, Vec<u8>),
     Beats(u64, Vec<f64>),
+    /// How loud the clip is that started at this second of its file.
+    Loud(u64, f64, Result<Option<f64>, String>),
+    /// Where it cuts to something else.
+    Scenes(u64, f64, Result<Vec<f64>, String>),
     /// For the clip that started at this second of this file.
     Baked(u64, u64, f64, Result<Media, String>),
     /// A frozen picture, for this clip at this second of the timeline.
@@ -444,6 +448,27 @@ impl App {
             0 => self.say("Nothing on the other tracks can be heard during this one."),
             _ => self.say("Done. Move the diamonds on it to change where it gets quieter."),
         }
+    }
+    /// Makes a clip as loud as videos usually are.
+    pub fn normalize(&mut self, id: u64, ctx: &egui::Context) {
+        self.listen_to(id, ctx, |m, from, len| (Msg::Loud, bake::loudness(m, from, len)));
+    }
+    /// Cuts a clip wherever the picture changes to something else.
+    pub fn split_scenes(&mut self, id: u64, ctx: &egui::Context) {
+        self.say("Looking for cuts…");
+        self.listen_to(id, ctx, |m, from, len| (Msg::Scenes, bake::scenes(m, from, len)));
+    }
+    /// Finds something out about the piece of the file a clip plays.
+    fn listen_to<T: Send + 'static>(&mut self, id: u64, ctx: &egui::Context, find: fn(&Media, f64, f64) -> (fn(u64, f64, T) -> Msg, T)) {
+        let Some((c, m)) = self.project.clip(id).and_then(|c| Some((c, self.project.media_of(c)?.clone()))) else { return };
+        let (from, len) = (c.src_in, c.speed.travelled(c.dur));
+        self.busy += 1;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let (msg, found) = find(&m, from, len);
+            tx.send(msg(id, from, found)).ok();
+            ctx.request_repaint();
+        });
     }
     pub fn cut_on_beats(&mut self, id: u64) {
         match self.project.cut_on_beats(id) {
@@ -935,6 +960,36 @@ impl App {
                         c.beats = beats;
                     }
                     self.say(if n > 0 { format!("Marked {n} beats. Clips snap to them.") } else { "No steady beat found.".into() });
+                }
+                Msg::Loud(id, src_in, r) => {
+                    self.busy -= 1;
+                    // What videos online are mostly made to.
+                    const WANTED: f64 = -14.0;
+                    let c = self.project.clip_mut(id).filter(|c| c.src_in == src_in);
+                    match (r, c) {
+                        (Err(e), _) => self.say(e),
+                        (Ok(None), _) => self.say("There is nothing to hear in it."),
+                        (_, None) => {}
+                        (Ok(Some(now)), Some(c)) => {
+                            let most = c.volume.keys.iter().map(|k| k.v).fold(c.volume.base, f64::max).max(0.01);
+                            // As loud as the file is now, so doing it twice changes nothing.
+                            let by = (10f64.powf((WANTED - now) / 20.0)).min(4.0) / most;
+                            c.volume.base *= by;
+                            c.volume.keys.iter_mut().for_each(|k| k.v *= by);
+                        }
+                    }
+                }
+                Msg::Scenes(id, src_in, r) => {
+                    self.busy -= 1;
+                    let same = self.project.clip(id).is_some_and(|c| c.src_in == src_in);
+                    match r {
+                        Err(e) => self.say(e),
+                        Ok(_) if !same => self.say("The clip changed while that was running, so it was left alone."),
+                        Ok(times) => match self.project.cut_at(id, &times) {
+                            0 | 1 => self.say("There are no cuts in it."),
+                            n => self.say(format!("Split into {n} scenes.")),
+                        },
+                    }
                 }
                 Msg::Baked(_, _, _, Err(e)) => {
                     self.busy -= 1;

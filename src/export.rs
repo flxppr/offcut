@@ -524,6 +524,26 @@ mod tests {
     }
 
     #[test]
+    fn finds_scenes_and_loudness() {
+        let dir = scratch("scenes");
+        let m = probe(&turning(&dir), 1).unwrap();
+        let cuts = crate::bake::scenes(&m, 1.0, 4.0).unwrap();
+        assert!(cuts.len() == 1 && (cuts[0] - 3.0).abs() < 0.05, "{cuts:?}");
+        assert_eq!(crate::bake::loudness(&m, 0.0, 2.0).unwrap(), None);
+        let loud = crate::bake::loudness(&m, 3.2, 2.5).unwrap().unwrap();
+        assert!((-16.0..-5.0).contains(&loud), "{loud}");
+        // At double speed the cut comes sooner.
+        let mut p = Project::default();
+        p.media = vec![m];
+        let mut c = Clip::new(2, Source::Media(1), 1.0, 2.0);
+        (c.src_in, c.speed.base) = (1.0, 2.0);
+        p.tracks[0].insert(c);
+        assert_eq!(p.cut_at(2, &cuts), 2);
+        assert!((p.tracks[0].clips[1].start - 2.0).abs() < 0.04, "{}", p.tracks[0].clips[1].start);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn animations_end_at_rest() {
         let mut comp = Compositor::headless().unwrap();
         let mut p = still_life();

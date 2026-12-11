@@ -1161,6 +1161,15 @@ impl Project {
         self.tracks[ti].insert(right);
         Some(new)
     }
+    /// Cuts a clip wherever its file gets to one of these seconds. Says into how many pieces.
+    pub fn cut_at(&mut self, id: u64, times: &[f64]) -> usize {
+        let Some(c) = self.clip(id) else { return 0 };
+        let on = |s: &f64| self.snap(c.start + c.speed.time_for(s - c.src_in));
+        let mut at: Vec<f64> = times.iter().map(on).collect();
+        at.sort_by(f64::total_cmp);
+        at.dedup();
+        at.iter().rev().filter(|t| self.split(id, **t).is_some()).count() + 1
+    }
     /// Makes a sound quieter wherever something on another track can be heard.
     pub fn quieten(&mut self, id: u64) -> usize {
         const RAMP: f64 = 0.3;
