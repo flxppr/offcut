@@ -41,9 +41,11 @@ pub fn load(file: &Path) -> Result<(Project, Vec<String>), String> {
     let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
     let json: Value = serde_json::from_str(&text).map_err(|_| "CapCut has locked this project, so nothing else can read it".to_string())?;
     let folder = file.parent().unwrap_or(Path::new("")).to_owned();
-    let mut b = Builder { materials: HashMap::new(), folder, p: Project::default(), media: HashMap::new(), lost: BTreeSet::new() };
+    let mut b = Builder { materials: HashMap::new(), folder, p: Project::default(), media: HashMap::new(), lost: BTreeSet::new(), groups: HashMap::new() };
     b.build(&json)?;
     b.p.magnet = json["config"]["maintrack_adsorb"] != false;
+    b.p.marks = list(&json["time_marks"]["mark_items"]).iter().map(|m| b.p.snap(secs(&m["time_range"]["start"]))).collect();
+    b.p.marks.sort_by(f64::total_cmp);
     b.p.validate()?;
     Ok((b.p, b.lost.into_iter().collect()))
 }
@@ -55,6 +57,7 @@ struct Builder<'a> {
     p: Project,
     media: HashMap<PathBuf, u64>,
     lost: BTreeSet<String>,
+    groups: HashMap<&'a str, u64>,
 }
 
 fn num(v: &Value) -> f64 {
@@ -161,6 +164,9 @@ impl<'a> Builder<'a> {
         let dur = self.p.snap(secs(&when["start"]) + secs(&when["duration"])) - start;
         let id = self.p.new_id();
         let mut c = Clip::new(id, source, start, dur.max(self.p.frame()));
+        if let Some(g) = s["group_id"].as_str().filter(|g| !g.is_empty()) {
+            c.group = *self.groups.entry(g).or_insert_with(|| self.p.new_id());
+        }
         // Letters larger than this editor makes them are blown up instead.
         let mut blown = 1.0;
         if let Source::Text(t) = &mut c.source {

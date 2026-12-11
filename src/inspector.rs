@@ -49,6 +49,8 @@ pub fn help(ui: &mut egui::Ui) {
         ("Ctrl Shift S", "Extract audio"),
         ("Ctrl R", "Speed"),
         ("Ctrl J", "Mark a beat"),
+        ("M", "Add or remove a marker"),
+        ("Ctrl G / Ctrl Shift G", "Group / ungroup"),
         ("N / P", "Auto snapping / main track magnet"),
         ("← →", "One frame (Shift: ten)"),
         ("↑ ↓", "Previous / next cut"),

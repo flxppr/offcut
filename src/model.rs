@@ -633,6 +633,12 @@ pub struct Clip {
     /// Beat marks, in file seconds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub beats: Vec<f64>,
+    /// Clips with the same number are selected and moved together. 0 is for none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub group: u64,
+}
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 impl Clip {
     pub fn new(id: u64, source: Source, start: f64, dur: f64) -> Self {
@@ -663,6 +669,7 @@ impl Clip {
             pitch: 0.0,
             denoise: false,
             beats: vec![],
+            group: 0,
         }
     }
     pub fn end(&self) -> f64 {
@@ -901,6 +908,9 @@ pub struct Project {
     /// The clips of the main track, the first one, stay end to end.
     #[serde(default)]
     pub magnet: bool,
+    /// Markers, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<f64>,
 }
 impl Default for Project {
     fn default() -> Self {
@@ -914,6 +924,7 @@ impl Default for Project {
             background: [0; 3],
             background_blur: false,
             magnet: true,
+            marks: vec![],
         }
     }
 }
@@ -1020,6 +1031,27 @@ impl Project {
     }
     pub fn clip_mut(&mut self, id: u64) -> Option<&mut Clip> {
         self.find(id).map(|(t, c)| &mut self.tracks[t].clips[c])
+    }
+    /// A clip and everything it is grouped with, the clip itself first.
+    pub fn together(&self, id: u64) -> Vec<u64> {
+        let group = self.clip(id).map_or(0, |c| c.group);
+        let rest = self.tracks.iter().flat_map(|t| &t.clips).filter(|c| group > 0 && c.group == group && c.id != id);
+        std::iter::once(id).chain(rest.map(|c| c.id)).collect()
+    }
+    /// Ties clips together, or takes them apart.
+    pub fn group(&mut self, ids: &[u64], on: bool) {
+        let group = if on { self.new_id() } else { 0 };
+        self.tracks.iter_mut().flat_map(|t| &mut t.clips).filter(|c| ids.contains(&c.id)).for_each(|c| c.group = group);
+    }
+    /// Puts a marker at `t`, or takes the one there away.
+    pub fn toggle_mark(&mut self, t: f64) {
+        let gap = self.frame() / 2.0;
+        let before = self.marks.len();
+        self.marks.retain(|m| (m - t).abs() >= gap);
+        if self.marks.len() == before {
+            self.marks.push(t);
+            self.marks.sort_by(f64::total_cmp);
+        }
     }
     /// How long a clip may get before it runs out of file. Pictures and text never do.
     pub fn max_dur(&self, clip: &Clip) -> f64 {
@@ -1146,11 +1178,11 @@ impl Project {
             });
         }
     }
-    /// Cuts a clip on every beat that is marked anywhere. Says into how many pieces.
+    /// Cuts a clip on every beat and marker. Says into how many pieces.
     pub fn cut_on_beats(&mut self, id: u64) -> usize {
         let Some(c) = self.clip(id) else { return 0 };
         let (start, end, frame) = (c.start, c.end(), self.frame());
-        let mut beats: Vec<f64> = self.tracks.iter().flat_map(|t| &t.clips).flat_map(Clip::beat_times).map(|t| self.snap(t)).collect();
+        let mut beats: Vec<f64> = self.tracks.iter().flat_map(|t| &t.clips).flat_map(Clip::beat_times).chain(self.marks.iter().copied()).map(|t| self.snap(t)).collect();
         beats.retain(|t| *t > start + frame / 2.0 && *t < end - frame / 2.0);
         beats.sort_by(f64::total_cmp);
         beats.dedup_by(|a, b| *a - *b < frame * 2.0);

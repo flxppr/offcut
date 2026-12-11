@@ -443,7 +443,7 @@ impl App {
     }
     pub fn cut_on_beats(&mut self, id: u64) {
         match self.project.cut_on_beats(id) {
-            0 | 1 => self.say("There are no beats to cut on. Select the music and use Auto beat, under Basic."),
+            0 | 1 => self.say("There are no beats to cut on. Select the music and use Auto beat, under Basic, or press M to add markers."),
             n => self.say(format!("Cut into {n} pieces.")),
         }
     }
@@ -1150,8 +1150,13 @@ impl App {
         let first = clips.iter().map(|c| c.1.start).fold(f64::INFINITY, f64::min);
         let before = self.project.clone();
         let mut ids = vec![];
+        // Copies make a group of their own.
+        let mut groups = HashMap::new();
         for (kind, mut c) in clips {
             c.id = self.project.new_id();
+            if c.group > 0 {
+                c.group = *groups.entry(c.group).or_insert_with(|| self.project.new_id());
+            }
             c.start = at + c.start - first;
             ids.push(c.id);
             self.place(c, kind, None);
@@ -1202,6 +1207,15 @@ impl App {
         }
         if hit(cmd, K::F) {
             self.fullscreen(ctx, !self.full);
+        }
+        if hit(cmd | shift, K::G) {
+            self.project.group(&self.selection, false);
+        }
+        if hit(cmd, K::G) && self.selection.len() > 1 {
+            self.project.group(&self.selection, true);
+        }
+        if hit(none, K::M) {
+            self.project.toggle_mark(self.playhead);
         }
         if hit(cmd, K::J) {
             self.mark_beat();
@@ -1729,7 +1743,7 @@ impl App {
         if r.clicked()
             && let Some(pos) = r.interact_pointer_pos()
         {
-            self.selection = under(pos).map(|b| b.0).into_iter().collect();
+            self.selection = under(pos).map_or(vec![], |b| self.project.together(b.0));
         }
         // The corners of what is selected, and the handle that turns it.
         let corners = |b: &(u64, egui::Pos2, egui::Vec2, f32)| {
