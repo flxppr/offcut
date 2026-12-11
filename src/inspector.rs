@@ -274,10 +274,15 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
                 });
             }
             let mut curve = None;
+            let mut drawn = false;
             if app.pages[1] == 1 {
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("None").clicked() {
+                    if curve_button(ui, "None", &[(0.0, 1.0), (1.0, 1.0)]).clicked() {
                         curve = Some(&[(0.0, 1.0), (1.0, 1.0)][..]);
+                    }
+                    if curve_button(ui, "Custom", &presets::CUSTOM_SPEED).clicked() {
+                        presets::curve_speed(&mut c, &presets::CUSTOM_SPEED, frame);
+                        drawn = true;
                     }
                     for (name, points) in presets::SPEED_CURVES {
                         if curve_button(ui, name, points).clicked() {
@@ -285,8 +290,13 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
                         }
                     }
                 });
+                if !c.speed.keys.is_empty() {
+                    drawn |= speed_graph(ui, &mut c, t, frame);
+                }
             }
-            if let Some(points) = curve {
+            if drawn {
+                c.dur = c.dur.min(next - c.start);
+            } else if let Some(points) = curve {
                 presets::curve_speed(&mut c, points, frame);
                 if points.iter().all(|p| p.1 == 1.0) {
                     c.speed = Anim::new(1.0);
@@ -385,6 +395,78 @@ fn curve_button(ui: &mut egui::Ui, name: &str, points: &[(f64, f64)]) -> egui::R
     p.text(pos2(rect.center().x, rect.bottom() - 4.0), egui::Align2::CENTER_BOTTOM, name, egui::FontId::proportional(11.5), Color32::from_gray(200));
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
     r
+}
+
+/// The speed along a clip, with points to pull. Says whether it was changed.
+fn speed_graph(ui: &mut egui::Ui, c: &mut Clip, t: f64, frame: f64) -> bool {
+    const FASTEST: f64 = 10.0;
+    let mut points = c.speed_points();
+    let (here, mut changed) = ((t / c.dur).clamp(0.0, 1.0), false);
+    let close = points.iter().position(|p| (p.0 - here).abs() < 0.02);
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let add = ui.add_enabled(close.is_none(), egui::Button::new("Add point")).on_hover_text("Where the playhead is");
+        if add.clicked() {
+            let i = points.partition_point(|p| p.0 < here);
+            points.insert(i, (here, c.speed.at(t)));
+            changed = true;
+        }
+        let inner = close.filter(|i| *i > 0 && i + 1 < points.len());
+        if ui.add_enabled(inner.is_some(), egui::Button::new("Delete point")).on_hover_text("The one under the playhead").clicked() {
+            points.remove(inner.unwrap());
+            changed = true;
+        }
+        ui.weak(format!("{:.1}s", c.dur));
+    });
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 170.0), egui::Sense::click_and_drag());
+    let g = rect.shrink2(vec2(12.0, 14.0));
+    let at = |&(u, v): &(f64, f64)| pos2(g.left() + g.width() * u as f32, g.center().y - g.height() / 2.0 * v.log(FASTEST).clamp(-1.0, 1.0) as f32);
+    let held = ui.scope_id().with("speed point");
+    if r.drag_started()
+        && let Some(p) = ui.input(|i| i.pointer.press_origin())
+    {
+        let near = (0..points.len()).min_by(|a, b| at(&points[*a]).distance(p).total_cmp(&at(&points[*b]).distance(p)));
+        // Every step starts from how the clip was, or rounding would nibble at it.
+        ui.data_mut(|d| match near.filter(|i| at(&points[*i]).distance(p) < 18.0) {
+            Some(i) => _ = d.insert_temp(held, (i, points.clone(), c.clone())),
+            None => d.remove::<(usize, Vec<(f64, f64)>, Clip)>(held),
+        });
+    }
+    let mut from = c.clone();
+    if r.dragged()
+        && let Some(p) = r.interact_pointer_pos()
+        && let Some((i, old, clip)) = ui.data(|d| d.get_temp::<(usize, Vec<(f64, f64)>, Clip)>(held))
+    {
+        points = old;
+        if i > 0 && i + 1 < points.len() {
+            let u = ((p.x - g.left()) / g.width()) as f64;
+            points[i].0 = u.clamp(points[i - 1].0 + 0.02, (points[i + 1].0 - 0.02).max(points[i - 1].0 + 0.02));
+        }
+        let v = FASTEST.powf((((g.center().y - p.y) / (g.height() / 2.0)) as f64).clamp(-1.0, 1.0));
+        points[i].1 = if (v - 1.0).abs() < 0.06 { 1.0 } else { (v * 20.0).round().max(2.0) / 20.0 };
+        ui.painter().text(at(&points[i]) + vec2(0.0, -9.0), egui::Align2::CENTER_BOTTOM, format!("{:.2}×", points[i].1), egui::FontId::proportional(12.0), Color32::WHITE);
+        from = clip;
+        changed = true;
+    }
+    if changed {
+        presets::curve_speed(&mut from, &points, frame);
+        *c = Clip { look: c.look.clone(), ..from };
+    }
+    let p = ui.painter_at(rect);
+    let back = p.add(egui::Shape::Noop);
+    for (v, name) in [(10.0, "10×"), (1.0, "1×"), (0.1, "0.1×")] {
+        let y = at(&(0.0, v)).y;
+        p.hline(g.x_range(), y, egui::Stroke::new(1.0, Color32::from_gray(50)));
+        p.text(pos2(g.left(), y), egui::Align2::LEFT_BOTTOM, name, egui::FontId::proportional(10.0), DIM);
+    }
+    p.set(back, egui::Shape::rect_filled(rect, 4.0, Color32::from_gray(18)));
+    p.vline(g.left() + g.width() * here as f32, g.y_range(), egui::Stroke::new(1.0, Color32::from_gray(200)));
+    let line = (0..=90).map(|i| i as f64 / 90.0).map(|u| at(&(u, c.speed.at(u * c.dur).max(0.1)))).collect();
+    p.add(egui::Shape::line(line, egui::Stroke::new(2.0, ACCENT)));
+    for q in &points {
+        p.circle(at(q), 5.5, Color32::WHITE, egui::Stroke::new(1.0, Color32::BLACK));
+    }
+    changed
 }
 
 fn motions(ui: &mut egui::Ui, g: &mut Gallery, c: &mut Clip, shown: &mut u8, words: bool) {

@@ -836,6 +836,11 @@ impl Clip {
         }
         self.look_keys.iter_mut().for_each(|k| k.t -= by);
     }
+    /// The speed curve as (share of the clip, speed), from its start to its end.
+    pub fn speed_points(&self) -> Vec<(f64, f64)> {
+        let inner = self.speed.keys.iter().filter(|k| k.t > 0.005 * self.dur && k.t < 0.995 * self.dur).map(|k| (k.t / self.dur, k.v));
+        std::iter::once((0.0, self.speed.at(0.0))).chain(inner).chain([(1.0, self.speed.at(self.dur))]).collect()
+    }
     /// The file second that plays `local` seconds into the clip.
     pub fn src_at(&self, local: f64) -> f64 {
         self.src_in + self.speed.travelled(local)

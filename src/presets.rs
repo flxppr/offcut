@@ -39,6 +39,9 @@ pub const SPEED_CURVES: [(&str, &[(f64, f64)]); 6] = [
     ("Flash out", &[(0.0, 1.0), (0.4, 1.0), (0.6, 5.0), (1.0, 5.0)]),
 ];
 
+/// A speed curve to start drawing from.
+pub const CUSTOM_SPEED: [(f64, f64); 5] = [(0.0, 1.0), (0.25, 1.0), (0.5, 1.0), (0.75, 1.0), (1.0, 1.0)];
+
 /// Gives a clip a speed curve that still plays the same piece of the file.
 pub fn curve_speed(c: &mut Clip, points: &[(f64, f64)], frame: f64) {
     let piece = c.speed.travelled(c.dur);
@@ -157,5 +160,19 @@ mod tests {
             let piece = c.speed.travelled(c.dur);
             assert!(piece <= 6.0 + 1e-6 && piece > 5.6, "{name} plays {piece} of 6 seconds");
         }
+    }
+
+    #[test]
+    fn a_drawn_speed_curve_can_be_read_back() {
+        let mut c = Clip::new(1, Source::Media(1), 0.0, 6.0);
+        let points = [(0.0, 1.0), (0.3, 0.5), (0.6, 4.0), (1.0, 2.0)];
+        curve_speed(&mut c, &points, 1.0 / 30.0);
+        for (a, b) in c.speed_points().iter().zip(points) {
+            assert!((a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 1e-9);
+        }
+        // A piece cut out of it starts and ends where it was cut.
+        c.trim_left(1.5);
+        let p = c.speed_points();
+        assert!(p[0].0 == 0.0 && p.last().unwrap().0 == 1.0 && p.windows(2).all(|w| w[0].0 < w[1].0));
     }
 }
