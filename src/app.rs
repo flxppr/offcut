@@ -1,6 +1,7 @@
 //! The editor window.
 use crate::audio::{self, Player};
 use crate::bake::{self, Bake};
+use crate::capcut;
 use crate::captions;
 use crate::icons;
 use crate::library::{self, Gallery, Pick, Tab};
@@ -45,6 +46,10 @@ enum Msg {
     Followed(u64, f64, Result<track::Path, String>),
     Encoders(Vec<(&'static str, &'static str)>),
     Exported(Result<PathBuf, String>),
+    /// A CapCut project, and what it had that could not be brought over.
+    Brought(Result<(Project, Vec<String>), String>),
+    /// Files that were missing, in their new places, and how many were looked for.
+    Found(Vec<Media>, usize),
     Trouble(String),
 }
 
@@ -71,6 +76,8 @@ struct ExportForm {
 enum Then {
     New,
     Open(Option<PathBuf>),
+    /// A CapCut project.
+    Bring(PathBuf),
     Quit,
 }
 
@@ -118,6 +125,8 @@ pub struct App {
     encoders: Vec<(&'static str, &'static str)>,
     export: Option<ExportForm>,
     asking: Option<Then>,
+    /// What a CapCut project had that could not be brought over.
+    left_out: Vec<String>,
     quitting: bool,
     note: Option<(String, Instant)>,
     /// Shown until it is fixed.
@@ -176,11 +185,14 @@ impl App {
             encoders: vec![export::ENCODERS[0]],
             export: None,
             asking: None,
+            left_out: vec![],
             quitting: false,
             note: None,
             alarm: ffmpeg::missing(),
         };
-        if let Some(p) = open {
+        if let Some(p) = open.as_ref().filter(|p| p.extension().is_some_and(|e| e == "json")) {
+            app.bring(p.clone(), &cc.egui_ctx);
+        } else if let Some(p) = open {
             app.open(&p);
         } else if let Some(p) = autosave_path().filter(|p| p.exists()).and_then(|p| Project::load(&p).ok()) {
             app.adopt(p, None);
@@ -224,6 +236,34 @@ impl App {
             Err(e) => self.say(format!("Could not open {}: {e}", path.display())),
         }
     }
+    /// Opens a CapCut project. Looking at all its files takes a moment.
+    fn bring(&mut self, file: PathBuf, ctx: &egui::Context) {
+        self.busy += 1;
+        self.say("Opening the CapCut project…");
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            tx.send(Msg::Brought(capcut::load(&file))).ok();
+            ctx.request_repaint();
+        });
+    }
+    /// Looks for missing files by name, in a folder and everything in it.
+    fn find_missing(&mut self, dir: PathBuf, ctx: &egui::Context) {
+        let missing: Vec<Media> = self.project.media.iter().filter(|m| !m.path.exists()).cloned().collect();
+        self.busy += 1;
+        self.say("Looking…");
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let found = ffmpeg::find(&dir, &missing);
+            tx.send(Msg::Found(found, missing.len())).ok();
+            ctx.request_repaint();
+        });
+    }
+    fn relink(&mut self, new: Media) {
+        if let Some(m) = self.project.media.iter_mut().find(|m| m.id == new.id) {
+            *m = new.clone();
+        }
+        self.examine(new);
+    }
     fn save(&mut self, elsewhere: bool) -> bool {
         let path = match &self.path {
             Some(p) if !elsewhere => Some(p.clone()),
@@ -266,6 +306,7 @@ impl App {
                     self.open(&p);
                 }
             }
+            Then::Bring(file) => self.bring(file, ctx),
             Then::Quit => {
                 self.quitting = true;
                 forget_autosave();
@@ -773,6 +814,29 @@ impl App {
                         Err(e) => format!("Export failed: {e}"),
                     });
                 }
+                Msg::Brought(Err(e)) => {
+                    self.busy -= 1;
+                    self.say(format!("Could not open it: {e}"));
+                }
+                Msg::Brought(Ok((p, lost))) => {
+                    self.busy -= 1;
+                    forget_autosave();
+                    let gone = p.media.iter().filter(|m| !m.path.exists()).count();
+                    self.adopt(p, None);
+                    self.on_disk = Project::default(); // it has not been saved here yet
+                    self.tab = Tab::Media;
+                    self.left_out = lost;
+                    if gone > 0 {
+                        self.left_out.insert(0, format!("Files not where CapCut left them: {gone}. Use Find missing files in the media list."));
+                    }
+                    self.view.fit(self.project.duration());
+                    self.say("Opened a copy. CapCut's own project stays as it is.");
+                }
+                Msg::Found(found, of) => {
+                    self.busy -= 1;
+                    self.say(format!("Found {} of {of} missing files.", found.len()));
+                    found.into_iter().for_each(|m| self.relink(m));
+                }
                 Msg::Trouble(s) => {
                     self.busy -= 1;
                     self.say(s);
@@ -930,7 +994,7 @@ impl App {
             let on_timeline = pos.is_some_and(|p| self.view.lanes.contains(p));
             self.import(dropped, on_timeline.then_some(self.playhead));
         }
-        if ctx.egui_wants_keyboard_input() || self.export.is_some() || self.asking.is_some() {
+        if ctx.egui_wants_keyboard_input() || self.export.is_some() || self.asking.is_some() || !self.left_out.is_empty() {
             return;
         }
         let hit = |m: Modifiers, k: K| ctx.input_mut(|i| i.consume_key(m, k));
@@ -1038,6 +1102,20 @@ impl App {
                 if ui.button("Open…").clicked() {
                     self.ask_then(&ctx, Then::Open(None));
                 }
+                ui.menu_button("Open from CapCut", |ui| {
+                    let all = capcut::projects();
+                    if all.is_empty() {
+                        ui.weak("No CapCut projects on this computer.");
+                    }
+                    egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+                        for (name, file) in all {
+                            if ui.button(name).clicked() {
+                                self.ask_then(&ctx, Then::Bring(file));
+                                ui.close();
+                            }
+                        }
+                    });
+                });
                 if ui.button("Save").clicked() {
                     self.save(false);
                 }
@@ -1121,6 +1199,12 @@ impl App {
             return;
         }
         let (mut place, mut remove, mut relink) = (None, None, None);
+        if self.project.media.iter().any(|m| !m.path.exists())
+            && ui.button("Find missing files…").clicked()
+            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+        {
+            self.find_missing(dir, &ui.ctx().clone());
+        }
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             for m in &self.project.media {
                 let gone = !m.path.exists();
@@ -1177,12 +1261,7 @@ impl App {
             && let Some(path) = rfd::FileDialog::new().pick_file()
         {
             match ffmpeg::probe(&path, id) {
-                Ok(new) => {
-                    if let Some(m) = self.project.media.iter_mut().find(|m| m.id == id) {
-                        *m = new.clone();
-                    }
-                    self.examine(new);
-                }
+                Ok(new) => self.relink(new),
                 Err(e) => self.say(e),
             }
         }
@@ -1320,6 +1399,22 @@ impl App {
                         self.asking = None;
                     }
                 });
+            });
+        }
+        if !self.left_out.is_empty() {
+            egui::Modal::new(egui::Id::unique("left out")).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.heading("Not everything came along");
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    for s in &self.left_out {
+                        ui.label(s);
+                    }
+                });
+                ui.add_space(8.0);
+                if ui.button("OK").clicked() {
+                    self.left_out.clear();
+                }
             });
         }
         let Some(mut form) = self.export.take() else { return };

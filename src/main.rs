@@ -2,6 +2,7 @@
 mod app;
 mod audio;
 mod bake;
+mod capcut;
 mod captions;
 mod export;
 mod ffmpeg;

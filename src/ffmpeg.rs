@@ -70,6 +70,34 @@ pub fn probe(path: &Path, id: u64) -> Result<Media, String> {
     Ok(Media { alpha, id, path: path.to_owned(), kind, duration, width, height, has_audio: audio, assume_bt709 })
 }
 
+/// Looks through a folder and everything in it for files with the same names as these.
+pub fn find(dir: &Path, missing: &[Media]) -> Vec<Media> {
+    let mut left: Vec<&Media> = missing.iter().collect();
+    let mut found = vec![];
+    let (mut dirs, mut seen) = (std::collections::VecDeque::from([dir.to_owned()]), 0);
+    while let Some(dir) = dirs.pop_front() {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            seen += 1;
+            // shortcut: gives up after this many files, raise it if somebody's drive is bigger
+            if left.is_empty() || seen > 500_000 {
+                return found;
+            }
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push_back(e.path());
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            left.retain(|m| {
+                let new = (m.name().to_lowercase() == name).then(|| probe(&e.path(), m.id).ok()).flatten();
+                let still_gone = new.is_none();
+                found.extend(new);
+                still_gone
+            });
+        }
+    }
+    found
+}
+
 /// What a decoder was opened for. A different answer means it has to be reopened.
 #[derive(Clone, PartialEq)]
 pub struct DecodeSpec {

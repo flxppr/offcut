@@ -53,9 +53,7 @@ pub fn curve_speed(c: &mut Clip, points: &[(f64, f64)], frame: f64) {
     c.speed = shape(dur);
     let k = dur / c.dur;
     c.dur = dur;
-    for a in c.anims_mut().into_iter().skip(1) {
-        a.keys.iter_mut().for_each(|key| key.t *= k);
-    }
+    c.stretch_keys(k);
 }
 
 /// (name, a font to use if it is installed, the look).
