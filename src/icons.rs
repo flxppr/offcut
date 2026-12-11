@@ -49,7 +49,7 @@ pub fn button(ui: &mut egui::Ui, icon: Icon, name: &str, works: bool, on: bool) 
     let (rect, r) = ui.allocate_exact_size(vec2(28.0, 24.0), if works { Sense::click() } else { Sense::hover() });
     let color = match () {
         _ if !works => Color32::from_gray(80),
-        _ if on => ACCENT,
+        _ if on => ACCENT(),
         _ if r.hovered() => Color32::WHITE,
         _ => Color32::from_gray(190),
     };

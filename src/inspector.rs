@@ -1,5 +1,5 @@
 //! The panel on the right: everything about the selected clip.
-use crate::app::{ACCENT, App, DIM};
+use crate::app::{ACCENT, App, DIM, TEXT};
 use crate::bake::Bake;
 use crate::library::{self, Gallery};
 use crate::model::*;
@@ -120,7 +120,7 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         for (to, name) in &tabs {
-            let color = if *to == side { ACCENT } else { Color32::from_gray(200) };
+            let color = if *to == side { ACCENT() } else { Color32::from_gray(200) };
             if ui.add(egui::Button::new(egui::RichText::new(*name).color(color)).frame(false)).clicked() {
                 app.side = *to;
             }
@@ -409,8 +409,8 @@ fn curve_button(ui: &mut egui::Ui, name: &str, points: &[(f64, f64)]) -> egui::R
     p.rect(rect, 3.0, Color32::from_gray(20), egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
     let graph = egui::Rect::from_min_max(rect.min + vec2(8.0, 8.0), rect.max - vec2(8.0, 20.0));
     let at = |&(u, v): &(f64, f64)| pos2(graph.left() + graph.width() * u as f32, graph.bottom() - graph.height() * ((v / 0.4).ln() / (5.0f64 / 0.4).ln()) as f32);
-    p.add(egui::Shape::line(points.iter().map(at).collect(), egui::Stroke::new(1.6, ACCENT)));
-    p.text(pos2(rect.center().x, rect.bottom() - 4.0), egui::Align2::CENTER_BOTTOM, name, egui::FontId::proportional(11.5), Color32::from_gray(200));
+    p.add(egui::Shape::line(points.iter().map(at).collect(), egui::Stroke::new(1.6, ACCENT())));
+    p.text(pos2(rect.center().x, rect.bottom() - 4.0), egui::Align2::CENTER_BOTTOM, name, egui::FontId::proportional(11.5), TEXT());
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
     r
 }
@@ -475,12 +475,12 @@ fn speed_graph(ui: &mut egui::Ui, c: &mut Clip, t: f64, frame: f64) -> bool {
     for (v, name) in [(10.0, "10×"), (1.0, "1×"), (0.1, "0.1×")] {
         let y = at(&(0.0, v)).y;
         p.hline(g.x_range(), y, egui::Stroke::new(1.0, Color32::from_gray(50)));
-        p.text(pos2(g.left(), y), egui::Align2::LEFT_BOTTOM, name, egui::FontId::proportional(10.0), DIM);
+        p.text(pos2(g.left(), y), egui::Align2::LEFT_BOTTOM, name, egui::FontId::proportional(10.0), DIM());
     }
     p.set(back, egui::Shape::rect_filled(rect, 4.0, Color32::from_gray(18)));
     p.vline(g.left() + g.width() * here as f32, g.y_range(), egui::Stroke::new(1.0, Color32::from_gray(200)));
     let line = (0..=90).map(|i| i as f64 / 90.0).map(|u| at(&(u, c.speed.at(u * c.dur).max(0.1)))).collect();
-    p.add(egui::Shape::line(line, egui::Stroke::new(2.0, ACCENT)));
+    p.add(egui::Shape::line(line, egui::Stroke::new(2.0, ACCENT())));
     for q in &points {
         p.circle(at(q), 5.5, Color32::WHITE, egui::Stroke::new(1.0, Color32::BLACK));
     }
@@ -876,7 +876,7 @@ fn pills(ui: &mut egui::Ui, now: &mut usize, names: &[&str]) {
         if i == *now {
             ui.painter().rect_filled(one, 4.0, Color32::from_rgb(66, 66, 72));
         }
-        let color = if i == *now || r.hovered() { Color32::WHITE } else { DIM };
+        let color = if i == *now || r.hovered() { Color32::WHITE } else { DIM() };
         ui.painter().text(one.center(), egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(12.5), color);
         if r.clicked() {
             *now = i;
@@ -909,7 +909,7 @@ fn graph(ui: &mut egui::Ui, h: &mut [f32; 4]) {
     p.rect_stroke(inner, 0.0, egui::Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Inside);
     let curve = Ease::Curve(*h);
     let line = (0..=48).map(|i| i as f32 / 48.0).map(|u| at(u, curve.apply(u as f64) as f32)).collect();
-    p.add(egui::Shape::line(line, egui::Stroke::new(2.0, ACCENT)));
+    p.add(egui::Shape::line(line, egui::Stroke::new(2.0, ACCENT())));
     for (from, to) in [(at(0.0, 0.0), at(h[0], h[1])), (at(1.0, 1.0), at(h[2], h[3]))] {
         p.line_segment([from, to], egui::Stroke::new(1.0, Color32::from_gray(150)));
         p.circle_filled(to, 6.0, Color32::WHITE);
@@ -953,8 +953,8 @@ fn diamond(ui: &mut egui::Ui, on: bool, animated: bool) -> egui::Response {
     let c = rect.center();
     let d = 5.0;
     let pts = vec![pos2(c.x - d, c.y), pos2(c.x, c.y - d), pos2(c.x + d, c.y), pos2(c.x, c.y + d)];
-    let line = if animated || r.hovered() { ACCENT } else { Color32::from_gray(110) };
-    let fill = if on { ACCENT } else { Color32::TRANSPARENT };
+    let line = if animated || r.hovered() { ACCENT() } else { Color32::from_gray(110) };
+    let fill = if on { ACCENT() } else { Color32::TRANSPARENT };
     ui.painter().add(egui::Shape::convex_polygon(pts, fill, egui::Stroke::new(1.3, line)));
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, "Keyframe"));
     r.on_hover_text(if on { "Remove keyframe" } else { "Add keyframe here" })

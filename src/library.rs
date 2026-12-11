@@ -1,5 +1,5 @@
 //! The panel on the left: everything that can be added.
-use crate::app::{ACCENT, App, DIM, RAISED};
+use crate::app::{ACCENT, App, DIM, RAISED, TEXT};
 use crate::icons::{self, Icon};
 use crate::model::*;
 use crate::render::{Cell, Compositor};
@@ -158,18 +158,18 @@ impl Gallery {
                         let p = ui.painter();
                         p.image(id, pic, uv, Color32::WHITE);
                         let (edge, wide) = match () {
-                            _ if lit(i) => (ACCENT, 2.0),
+                            _ if lit(i) => (ACCENT(), 2.0),
                             _ if r.hovered() => (Color32::from_gray(150), 1.0),
                             _ => (Color32::TRANSPARENT, 1.0),
                         };
                         p.rect_stroke(pic, 3.0, Stroke::new(wide, edge), StrokeKind::Inside);
                         if r.hovered() && !square {
                             let at = pic.right_bottom() - vec2(12.0, 12.0);
-                            p.circle_filled(at, 8.0, ACCENT);
+                            p.circle_filled(at, 8.0, ACCENT());
                             icons::paint(p, icons::PLUS, at, 8.0, Color32::BLACK);
                         }
                         if !square {
-                            let color = if lit(i) { ACCENT } else { Color32::from_gray(200) };
+                            let color = if lit(i) { ACCENT() } else { Color32::from_gray(200) };
                             ui.painter_at(rect).text(pos2(rect.left() + 1.0, pic.bottom() + 2.0), Align2::LEFT_TOP, name, FontId::proportional(11.5), color);
                         }
                     }
@@ -343,7 +343,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 let on = app.tab == tab;
                 r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, name));
                 let color = match () {
-                    _ if on => ACCENT,
+                    _ if on => ACCENT(),
                     _ if r.hovered() => Color32::WHITE,
                     _ => Color32::from_gray(190),
                 };
@@ -367,9 +367,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let on = app.group == i;
             r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, *name));
             if on || r.hovered() {
-                ui.painter().rect_filled(rect, 4.0, RAISED);
+                ui.painter().rect_filled(rect, 4.0, RAISED());
             }
-            let color = if on { ACCENT } else { Color32::from_gray(200) };
+            let color = if on { ACCENT() } else { Color32::from_gray(200) };
             ui.painter().text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(12.5), color);
             if r.clicked() {
                 app.group = i;
@@ -480,12 +480,12 @@ fn audio(app: &mut App, ui: &mut egui::Ui) -> Option<Pick> {
         ui.horizontal(|ui| {
             let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width() - 54.0, 24.0), Sense::click_and_drag());
             if r.hovered() {
-                ui.painter().rect_filled(rect, 3.0, RAISED);
+                ui.painter().rect_filled(rect, 3.0, RAISED());
             }
             r.dnd_set_drag_payload(Pick::Sound(i));
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Listen to {name}")));
-            ui.painter().text(rect.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(13.0), Color32::from_gray(220));
-            ui.painter().text(rect.right_center() - vec2(6.0, 0.0), Align2::RIGHT_CENTER, format!("{len:.1}s"), FontId::proportional(11.0), DIM);
+            ui.painter().text(rect.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(13.0), TEXT());
+            ui.painter().text(rect.right_center() - vec2(6.0, 0.0), Align2::RIGHT_CENTER, format!("{len:.1}s"), FontId::proportional(11.0), DIM());
             if r.on_hover_text("Click to listen").clicked() {
                 app.listen(i);
             }

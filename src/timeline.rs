@@ -1,5 +1,5 @@
 //! The timeline: drawing it, and dragging things around on it.
-use crate::app::{ACCENT, App, DIM, RAISED, WHOLE, clock};
+use crate::app::{ACCENT, App, DIM, RAISED, TEXT, WHOLE, clock};
 use crate::audio::PEAKS;
 use crate::icons::{self, Icon};
 use crate::library::{Pick, Tab};
@@ -592,7 +592,7 @@ fn draw(app: &App, ui: &egui::Ui, all: Rect, lanes: Rect, rows: &[(usize, f32, f
     ruler(app, &p, all, lanes);
     let lp = ui.painter_at(lanes);
     for &(i, top, h) in rows {
-        lp.rect_filled(Rect::from_min_size(pos2(lanes.left(), top), vec2(lanes.width(), h)), 3.0, Color32::from_rgb(34, 34, 38));
+        lp.rect_filled(Rect::from_min_size(pos2(lanes.left(), top), vec2(lanes.width(), h)), 3.0, RAISED());
         let tr = &app.project.tracks[i];
         for c in &tr.clips {
             let rect = Rect::from_min_max(pos2(to_x(app, c.start), top), pos2(to_x(app, c.end()), top + h));
@@ -604,7 +604,7 @@ fn draw(app: &App, ui: &egui::Ui, all: Rect, lanes: Rect, rows: &[(usize, f32, f
     for (id, at) in cuts(app, rows) {
         let set = app.project.clip(id).is_some_and(|c| c.transition.is_some());
         let r = Rect::from_center_size(at, vec2(16.0, 16.0));
-        lp.rect(r, 4.0, if set { ACCENT } else { Color32::from_gray(225) }, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Outside);
+        lp.rect(r, 4.0, if set { ACCENT() } else { Color32::from_gray(225) }, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Outside);
         // Two triangles meeting in the middle.
         for side in [-1.0, 1.0] {
             let pts = vec![at + vec2(side * 5.0, -4.0), at, at + vec2(side * 5.0, 4.0)];
@@ -613,10 +613,10 @@ fn draw(app: &App, ui: &egui::Ui, all: Rect, lanes: Rect, rows: &[(usize, f32, f
     }
     if let Some(d) = &app.view.drag {
         if let Some(t) = d.snapped {
-            lp.vline(to_x(app, t), lanes.y_range(), Stroke::new(1.0, ACCENT));
+            lp.vline(to_x(app, t), lanes.y_range(), Stroke::new(1.0, ACCENT()));
         }
         if let (What::Box(from), Some(pos)) = (d.what, ui.input(|i| i.pointer.latest_pos())) {
-            lp.rect(Rect::from_two_pos(from, pos), 0.0, ACCENT.gamma_multiply(0.15), Stroke::new(1.0, ACCENT), StrokeKind::Inside);
+            lp.rect(Rect::from_two_pos(from, pos), 0.0, ACCENT().gamma_multiply(0.15), Stroke::new(1.0, ACCENT()), StrokeKind::Inside);
         }
     }
     let x = to_x(app, app.playhead);
@@ -637,13 +637,13 @@ fn ruler(app: &App, p: &egui::Painter, all: Rect, lanes: Rect) {
         }
         p.vline(x, all.top() + 14.0..=all.top() + RULER, Stroke::new(1.0, Color32::from_gray(80)));
         let label = if step < 1.0 { format!("{t:.1}") } else { clock(t, 0) };
-        p.text(pos2(x + 4.0, all.top() + 3.0), Align2::LEFT_TOP, label, FontId::proportional(11.0), Color32::from_gray(140));
+        p.text(pos2(x + 4.0, all.top() + 3.0), Align2::LEFT_TOP, label, FontId::proportional(11.0), DIM());
         n += 1.0;
     }
     for t in &app.project.marks {
         let at = pos2(to_x(app, *t), all.top() + 13.0);
         let flag = [(-4.0, -6.0), (4.0, -6.0), (4.0, 1.0), (0.0, 6.0), (-4.0, 1.0)];
-        p.add(egui::Shape::convex_polygon(flag.map(|(x, y)| at + vec2(x, y)).to_vec(), ACCENT, Stroke::NONE));
+        p.add(egui::Shape::convex_polygon(flag.map(|(x, y)| at + vec2(x, y)).to_vec(), ACCENT(), Stroke::NONE));
     }
 }
 
@@ -695,9 +695,9 @@ fn clip(app: &App, ui: &egui::Ui, lanes: Rect, rect: Rect, tr: &Track, c: &Clip)
     if let Some(tn) = c.crossing() {
         let x = to_x(app, c.start + tn.dur);
         let pts = vec![rect.left_top(), pos2(x, rect.top()), rect.left_bottom()];
-        p.add(egui::Shape::convex_polygon(pts, ACCENT.gamma_multiply(0.35), Stroke::NONE));
+        p.add(egui::Shape::convex_polygon(pts, ACCENT().gamma_multiply(0.35), Stroke::NONE));
         let x = cross_end(app, c, &tn);
-        p.vline(x, rect.top() + 3.0..=rect.top() + 14.0, Stroke::new(3.0, ACCENT));
+        p.vline(x, rect.top() + 3.0..=rect.top() + 14.0, Stroke::new(3.0, ACCENT()));
         if app.view.drag.as_ref().is_some_and(|d| d.what == What::Cross(c.id)) {
             p.text(pos2(x + 6.0, rect.top() + 16.0), Align2::LEFT_TOP, format!("{:.2}s", tn.dur), FontId::proportional(12.0), Color32::WHITE);
         }
@@ -725,7 +725,7 @@ fn clip(app: &App, ui: &egui::Ui, lanes: Rect, rect: Rect, tr: &Track, c: &Clip)
             p.text(pos2(to_x(app, from) + 8.0, volume_y(v, rect.bottom()) - 2.0), Align2::LEFT_BOTTOM, format!("{:.0}%", v * 100.0), FontId::proportional(12.0), Color32::WHITE);
         }
     }
-    let moves = Stroke::new(2.0, ACCENT);
+    let moves = Stroke::new(2.0, ACCENT());
     if let Some(m) = c.enter {
         p.hline(rect.left()..=to_x(app, c.start + m.dur.min(c.dur)), rect.bottom() - 1.5, moves);
     }
@@ -735,7 +735,7 @@ fn clip(app: &App, ui: &egui::Ui, lanes: Rect, rect: Rect, tr: &Track, c: &Clip)
     for t in c.beat_times() {
         let x = to_x(app, t);
         if seen.x_range().contains(x) {
-            p.vline(x, rect.top() + 15.0..=rect.top() + 22.0, Stroke::new(1.0, ACCENT));
+            p.vline(x, rect.top() + 15.0..=rect.top() + 22.0, Stroke::new(1.0, ACCENT()));
         }
     }
     for t in c.key_times() {
@@ -760,7 +760,7 @@ fn clip(app: &App, ui: &egui::Ui, lanes: Rect, rect: Rect, tr: &Track, c: &Clip)
         s if (s - 1.0).abs() > 1e-3 => format!("{name}  {s:.2}×"),
         _ => name,
     };
-    p.text(pos2(seen.left().max(rect.left()) + 5.0, rect.top() + 1.0), Align2::LEFT_TOP, name, FontId::proportional(11.0), Color32::from_gray(230));
+    p.text(pos2(seen.left().max(rect.left()) + 5.0, rect.top() + 1.0), Align2::LEFT_TOP, name, FontId::proportional(11.0), TEXT());
     if app.selection.contains(&c.id) {
         p.rect_stroke(rect, 3.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
     } else {
@@ -778,7 +778,7 @@ fn headers(app: &mut App, ui: &mut egui::Ui, all: Rect, lanes: Rect, rows: &[(us
     for (n, &(i, top, h)) in rows.iter().enumerate() {
         let tr = &mut app.project.tracks[i];
         let rect = Rect::from_min_size(pos2(all.left(), top), vec2(column.width(), h));
-        inner.painter().rect_filled(rect, 3.0, Color32::from_rgb(34, 34, 38));
+        inner.painter().rect_filled(rect, 3.0, RAISED());
         let name = if tr.kind == TrackKind::Video { format!("Video {}", videos - n) } else { format!("Audio {}", n + 1 - videos) };
         let r = inner.interact(rect, inner.scope_id().with(("head", i)), Sense::click()).on_hover_text(name);
         let mut toggles: Vec<(Icon, &str, &mut bool)> = vec![(icons::LOCK, "Lock track", &mut tr.locked)];
@@ -792,12 +792,12 @@ fn headers(app: &mut App, ui: &mut egui::Ui, all: Rect, lanes: Rect, rows: &[(us
             let b = inner.interact(Rect::from_center_size(at, vec2(24.0, 22.0)), inner.scope_id().with(("toggle", i, k)), Sense::click());
             b.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, what));
             if b.hovered() {
-                inner.painter().rect_filled(b.rect, 4.0, RAISED);
+                inner.painter().rect_filled(b.rect, 4.0, RAISED());
             }
-            icons::paint(inner.painter(), icon, at, 14.0, if *on { ACCENT } else { DIM });
+            icons::paint(inner.painter(), icon, at, 14.0, if *on { ACCENT() } else { DIM() });
             // Off is crossed out.
             if *on && k > 0 {
-                inner.painter().line_segment([at + vec2(-7.0, 7.0), at + vec2(7.0, -7.0)], Stroke::new(1.5, ACCENT));
+                inner.painter().line_segment([at + vec2(-7.0, 7.0), at + vec2(7.0, -7.0)], Stroke::new(1.5, ACCENT()));
             }
             if b.on_hover_text(what).clicked() {
                 *on = !*on;

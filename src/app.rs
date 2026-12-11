@@ -15,17 +15,53 @@ use crate::{inspector, text, timeline, track};
 use eframe::egui::{self, Align2, Color32, FontId, Key as K, Modifiers, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-pub const ACCENT: Color32 = Color32::from_rgb(0, 193, 205);
-/// Behind the panels, the panels, and what is raised on them.
-pub const BACK: Color32 = Color32::from_rgb(28, 28, 28);
-pub const PANEL: Color32 = Color32::from_rgb(38, 38, 38);
-pub const RAISED: Color32 = Color32::from_rgb(50, 50, 50);
-pub const DIM: Color32 = Color32::from_rgb(150, 150, 156);
+/// 0 Dark, 1 Light, 2 AMOLED. Switched from the menu, kept across runs.
+pub static THEME: AtomicU8 = AtomicU8::new(0);
+pub const THEMES: [&str; 3] = ["Dark", "Light", "AMOLED"];
+
+/// The colours the whole editor is painted from. accent, back (behind panels),
+/// panel, raised (on panels), dim (secondary text), text (primary), field (inputs).
+#[derive(Clone, Copy)]
+pub struct Pal {
+    pub accent: Color32,
+    pub back: Color32,
+    pub panel: Color32,
+    pub raised: Color32,
+    pub dim: Color32,
+    pub text: Color32,
+    pub field: Color32,
+    pub light: bool,
+}
+
+pub fn pal() -> Pal {
+    let c = Color32::from_rgb;
+    match THEME.load(Ordering::Relaxed) {
+        1 => Pal { accent: c(30, 111, 235), back: c(226, 228, 233), panel: c(243, 244, 246), raised: c(255, 255, 255), dim: c(107, 114, 128), text: c(28, 31, 35), field: c(255, 255, 255), light: true },
+        2 => Pal { accent: c(47, 85, 212), back: c(0, 0, 0), panel: c(14, 14, 14), raised: c(26, 26, 26), dim: c(136, 149, 167), text: c(255, 255, 255), field: c(0, 0, 0), light: false },
+        _ => Pal { accent: c(0, 193, 205), back: c(28, 28, 28), panel: c(38, 38, 38), raised: c(50, 50, 50), dim: c(150, 150, 156), text: c(202, 202, 202), field: c(28, 28, 28), light: false },
+    }
+}
+
+#[allow(non_snake_case)]
+pub fn ACCENT() -> Color32 { pal().accent }
+#[allow(non_snake_case)]
+pub fn BACK() -> Color32 { pal().back }
+#[allow(non_snake_case)]
+pub fn PANEL() -> Color32 { pal().panel }
+#[allow(non_snake_case)]
+pub fn RAISED() -> Color32 { pal().raised }
+#[allow(non_snake_case)]
+pub fn DIM() -> Color32 { pal().dim }
+#[allow(non_snake_case)]
+pub fn TEXT() -> Color32 { pal().text }
+/// What reads on top of an accent-filled button.
+#[allow(non_snake_case)]
+pub fn INK() -> Color32 { if THEME.load(Ordering::Relaxed) == 0 { Color32::BLACK } else { Color32::WHITE } }
 pub const THUMB: (u32, u32) = (160, 90);
 pub const WHOLE: Rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
 
@@ -183,6 +219,9 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext, open: Option<PathBuf>) -> Self {
+        if let Some(t) = data_dir().and_then(|d| std::fs::read_to_string(d.join("theme.txt")).ok()).and_then(|s| s.trim().parse::<u8>().ok()).filter(|&t| (t as usize) < THEMES.len()) {
+            THEME.store(t, Ordering::Relaxed);
+        }
         style(&cc.egui_ctx);
         let gpu = cc.wgpu_render_state.clone().expect("Offcut draws with wgpu");
         let (tx, rx) = channel();
@@ -822,6 +861,14 @@ impl App {
         self.full = on;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
+    fn set_theme(&self, idx: u8, ctx: &egui::Context) {
+        THEME.store(idx, Ordering::Relaxed);
+        style(ctx);
+        ctx.request_repaint();
+        if let Some(d) = data_dir() {
+            std::fs::write(d.join("theme.txt"), idx.to_string()).ok();
+        }
+    }
     fn start_form(&mut self) {
         if self.project.duration() > 0.0 {
             let size = self.project.height.min(self.project.width);
@@ -1403,7 +1450,7 @@ impl App {
         let whole = ui.max_rect();
         ui.horizontal_centered(|ui| {
             let ctx = ui.ctx().clone();
-            ui.label(egui::RichText::new("Offcut").strong().size(15.0).color(Color32::WHITE));
+            ui.label(egui::RichText::new("Offcut").strong().size(15.0).color(TEXT()));
             ui.add_space(6.0);
             ui.menu_button("Menu", |ui| {
                 if ui.button("Back to home page").clicked() {
@@ -1435,6 +1482,15 @@ impl App {
                 if ui.button("Save as…").clicked() {
                     self.save(true);
                 }
+                ui.menu_button("Theme", |ui| {
+                    let now = THEME.load(Ordering::Relaxed);
+                    for (i, name) in THEMES.iter().enumerate() {
+                        if ui.radio(now as usize == i, *name).clicked() {
+                            self.set_theme(i as u8, &ctx);
+                            ui.close();
+                        }
+                    }
+                });
                 ui.separator();
                 if ui.button("Import…").clicked() {
                     self.pick_files();
@@ -1462,7 +1518,7 @@ impl App {
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let go = egui::Button::new(egui::RichText::new("Export").color(Color32::BLACK)).fill(ACCENT);
+                let go = egui::Button::new(egui::RichText::new("Export").color(INK())).fill(ACCENT());
                 if ui.add_enabled(self.project.duration() > 0.0, go).on_hover_text("Export (Ctrl E)").clicked() {
                     self.start_form();
                 }
@@ -1475,7 +1531,7 @@ impl App {
             });
         });
         let name = if self.unsaved() { format!("{} (not saved)", self.name()) } else { self.name() };
-        ui.painter().text(whole.center(), Align2::CENTER_CENTER, name, FontId::proportional(13.0), Color32::from_gray(210));
+        ui.painter().text(whole.center(), Align2::CENTER_CENTER, name, FontId::proportional(13.0), TEXT());
     }
 
     /// The start screen.
@@ -1487,7 +1543,7 @@ impl App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {
             let (rect, r) = ui.allocate_exact_size(vec2(wide, 110.0), Sense::click());
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "New project"));
-            ui.painter().rect_filled(rect, 8.0, if r.hovered() { ACCENT.gamma_multiply(0.45) } else { ACCENT.gamma_multiply(0.28) });
+            ui.painter().rect_filled(rect, 8.0, if r.hovered() { ACCENT().gamma_multiply(0.45) } else { ACCENT().gamma_multiply(0.28) });
             icons::paint(ui.painter(), icons::PLUS, rect.center() - vec2(0.0, 14.0), 24.0, Color32::WHITE);
             ui.painter().text(rect.center() + vec2(0.0, 20.0), Align2::CENTER_CENTER, "New project", FontId::proportional(15.0), Color32::WHITE);
             if r.clicked() {
@@ -1522,16 +1578,16 @@ impl App {
                             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
                             let p = ui.painter_at(rect);
                             let pic = Rect::from_min_size(rect.min, vec2(w, w * 9.0 / 16.0));
-                            p.rect_filled(pic, 6.0, RAISED);
+                            p.rect_filled(pic, 6.0, RAISED());
                             match cover.and_then(|c| self.sketches.get(c)).and_then(|s| s.thumbs.first()) {
                                 Some((_, t)) => _ = p.image(t.id(), pic, WHOLE, Color32::WHITE),
-                                None => icons::paint(&p, icons::MEDIA, pic.center(), 26.0, DIM),
+                                None => icons::paint(&p, icons::MEDIA, pic.center(), 26.0, DIM()),
                             }
                             if r.hovered() {
-                                p.rect_stroke(pic, 6.0, Stroke::new(1.5, ACCENT), StrokeKind::Inside);
+                                p.rect_stroke(pic, 6.0, Stroke::new(1.5, ACCENT()), StrokeKind::Inside);
                             }
                             p.text(pic.left_bottom() + vec2(2.0, 5.0), Align2::LEFT_TOP, name, FontId::proportional(13.0), Color32::from_gray(225));
-                            p.text(pic.left_bottom() + vec2(2.0, 23.0), Align2::LEFT_TOP, from, FontId::proportional(11.0), DIM);
+                            p.text(pic.left_bottom() + vec2(2.0, 23.0), Align2::LEFT_TOP, from, FontId::proportional(11.0), DIM());
                             if r.clicked() {
                                 self.go(&ctx, then.clone());
                             }
@@ -1565,7 +1621,7 @@ impl App {
 
     /// The look of everything, shown while nothing is selected.
     pub fn details(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("Details").color(ACCENT));
+        ui.label(egui::RichText::new("Details").color(ACCENT()));
         ui.separator();
         let p = &self.project;
         let shape = match (p.width, p.height) {
@@ -1586,7 +1642,7 @@ impl App {
         ];
         egui::Grid::new("details").num_columns(2).spacing([18.0, 12.0]).show(ui, |ui| {
             for (name, value) in rows {
-                ui.label(egui::RichText::new(name).color(DIM));
+                ui.label(egui::RichText::new(name).color(DIM()));
                 ui.add(egui::Label::new(value).wrap());
                 ui.end_row();
             }
@@ -1603,12 +1659,12 @@ impl App {
             let (rect, r) = ui.allocate_exact_size(ui.available_size() - vec2(0.0, 4.0), Sense::click());
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Import"));
             let p = ui.painter();
-            p.rect_filled(rect, 6.0, if r.hovered() { RAISED } else { Color32::from_rgb(34, 34, 38) });
+            p.rect_filled(rect, 6.0, if r.hovered() { RAISED() } else { Color32::from_rgb(34, 34, 38) });
             let at = rect.center();
-            p.circle_filled(at - vec2(0.0, 16.0), 13.0, ACCENT);
+            p.circle_filled(at - vec2(0.0, 16.0), 13.0, ACCENT());
             icons::paint(p, icons::PLUS, at - vec2(0.0, 16.0), 12.0, Color32::BLACK);
             p.text(at + vec2(0.0, 12.0), Align2::CENTER_CENTER, "Import", FontId::proportional(14.0), Color32::from_gray(225));
-            p.text(at + vec2(0.0, 31.0), Align2::CENTER_CENTER, "Videos, photos and audio. You can also drop them here.", FontId::proportional(11.5), DIM);
+            p.text(at + vec2(0.0, 31.0), Align2::CENTER_CENTER, "Videos, photos and audio. You can also drop them here.", FontId::proportional(11.5), DIM());
             if r.clicked() {
                 self.pick_files();
             }
@@ -1644,11 +1700,11 @@ impl App {
                         r.dnd_set_drag_payload(m.id);
                         let p = ui.painter_at(rect);
                         let pic = Rect::from_min_size(rect.min, vec2(w, high));
-                        p.rect_filled(pic, 4.0, RAISED);
+                        p.rect_filled(pic, 4.0, RAISED());
                         if let Some((_, t)) = self.sketches.get(&m.path).and_then(|l| l.thumbs.first()) {
                             p.image(t.id(), pic, WHOLE, Color32::WHITE);
                         } else if m.kind == MediaKind::Audio {
-                            icons::paint(&p, icons::AUDIO, pic.center(), 24.0, ACCENT);
+                            icons::paint(&p, icons::AUDIO, pic.center(), 24.0, ACCENT());
                         }
                         let badge = |at: egui::Pos2, left: bool, s: &str, color| {
                             let g = p.layout_no_wrap(s.into(), FontId::proportional(10.5), color);
@@ -1667,8 +1723,8 @@ impl App {
                         }
                         let plus = Rect::from_center_size(pic.right_bottom() - vec2(14.0, 14.0), vec2(20.0, 20.0));
                         if r.hovered() {
-                            p.rect_stroke(pic, 4.0, Stroke::new(1.0, ACCENT), StrokeKind::Inside);
-                            p.circle_filled(plus.center(), 9.0, ACCENT);
+                            p.rect_stroke(pic, 4.0, Stroke::new(1.0, ACCENT()), StrokeKind::Inside);
+                            p.circle_filled(plus.center(), 9.0, ACCENT());
                             icons::paint(&p, icons::PLUS, plus.center(), 9.0, Color32::BLACK);
                         }
                         p.text(pic.left_bottom() + vec2(1.0, 4.0), Align2::LEFT_TOP, m.name(), FontId::proportional(11.5), Color32::from_gray(200));
@@ -1716,7 +1772,7 @@ impl App {
         let area = ui.available_rect_before_wrap();
         let head = if self.full { 0.0 } else { 24.0 };
         if !self.full {
-            ui.painter().text(area.min + vec2(2.0, 2.0), Align2::LEFT_TOP, "Player", FontId::proportional(13.0), Color32::from_gray(210));
+            ui.painter().text(area.min + vec2(2.0, 2.0), Align2::LEFT_TOP, "Player", FontId::proportional(13.0), DIM());
         }
         let stage = Rect::from_min_max(area.min + vec2(0.0, head), area.max - vec2(0.0, transport));
         let (pw, ph) = (self.project.width as f32, self.project.height as f32);
@@ -1750,7 +1806,7 @@ impl App {
         let play = Rect::from_center_size(bar.center(), vec2(34.0, 28.0));
         let r = ui.interact(play, ui.scope_id().with("play"), Sense::click());
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, if self.playing { "Pause" } else { "Play" }));
-        let color = if r.hovered() { ACCENT } else { Color32::WHITE };
+        let color = if r.hovered() { ACCENT() } else { Color32::WHITE };
         let c = play.center();
         if self.playing {
             for x in [-4.0, 4.0] {
@@ -1766,8 +1822,8 @@ impl App {
             ui.horizontal_centered(|ui| {
                 let fps = self.project.fps;
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(egui::RichText::new(timecode(self.playhead, fps)).color(ACCENT).size(12.0));
-                ui.label(egui::RichText::new(timecode(self.project.duration(), fps)).color(DIM).size(12.0));
+                ui.label(egui::RichText::new(timecode(self.playhead, fps)).color(ACCENT()).size(12.0));
+                ui.label(egui::RichText::new(timecode(self.project.duration(), fps)).color(DIM()).size(12.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icons::button(ui, icons::FULL, "Full screen (Ctrl F)", true, self.full) {
                         let ctx = ui.ctx().clone();
@@ -1941,7 +1997,7 @@ impl App {
         let p = ui.painter_at(stage);
         p.rect_stroke(canvas, 0.0, Stroke::new(1.0, Color32::from_gray(50)), StrokeKind::Outside);
         for b in boxes.iter().filter(|b| self.selection.contains(&b.0)) {
-            p.add(egui::Shape::closed_line(corners(b).to_vec(), Stroke::new(1.5, ACCENT)));
+            p.add(egui::Shape::closed_line(corners(b).to_vec(), Stroke::new(1.5, ACCENT())));
         }
         if let Some((b, _)) = shape {
             p.add(egui::Shape::closed_line(corners(&b).to_vec(), Stroke::new(1.5, Color32::WHITE)));
@@ -2063,10 +2119,10 @@ impl App {
             let canvas = Rect::from_center_size(rect.center(), vec2(pw as f32 * fit, ph as f32 * fit));
             match &self.preview {
                 Some((id, _)) => { p.image(*id, canvas, WHOLE, Color32::WHITE); }
-                None => { p.text(rect.center(), Align2::CENTER_CENTER, "Media Not Found", FontId::proportional(13.0), DIM); }
+                None => { p.text(rect.center(), Align2::CENTER_CENTER, "Media Not Found", FontId::proportional(13.0), DIM()); }
             }
             let c = rect.center();
-            let col = if hit.hovered() { ACCENT } else { Color32::from_white_alpha(235) };
+            let col = if hit.hovered() { ACCENT() } else { Color32::from_white_alpha(235) };
             if self.playing {
                 for x in [-5.0, 5.0] {
                     p.rect_filled(Rect::from_center_size(c + vec2(x, 0.0), vec2(5.0, 18.0)), 1.0, col);
@@ -2097,7 +2153,7 @@ impl App {
                 ui.set_width(330.0);
                 egui::Grid::new("export head").num_columns(2).spacing([12.0, 9.0]).show(ui, |ui| {
                     ui.label("Export timeline");
-                    ui.colored_label(ACCENT, "Timeline 01");
+                    ui.colored_label(ACCENT(), "Timeline 01");
                     ui.end_row();
                     ui.label("Name");
                     ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(230.0));
@@ -2180,7 +2236,7 @@ impl App {
             let mb = if form.kind == "mp3" { dur * 0.032 } else { dur * mbps / 8.0 };
             ui.weak(format!("Duration: {dur:.0}s | Size: about {mb:.0} MB"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let export = egui::Button::new(egui::RichText::new("Export").color(Color32::BLACK)).fill(ACCENT);
+                let export = egui::Button::new(egui::RichText::new("Export").color(INK())).fill(ACCENT());
                 go = ui.add(export).clicked();
                 keep = !ui.button("Cancel").clicked();
             });
@@ -2235,7 +2291,7 @@ impl eframe::App for App {
             self.ask_then(&ctx, Then::Quit);
         }
         self.keys(&ctx);
-        let back = egui::Frame::new().fill(BACK);
+        let back = egui::Frame::new().fill(BACK());
         if let Some(home) = self.home.take() {
             self.home = Some(Home { recent: vec![], capcut: vec![] });
             egui::CentralPanel::default().frame(back).show(ui, |ui| self.home(ui, &home));
@@ -2248,8 +2304,8 @@ impl eframe::App for App {
             self.settle(&ctx);
             return;
         }
-        let card = || egui::Frame::new().fill(PANEL).corner_radius(6).inner_margin(8).outer_margin(2);
-        ui.painter().rect_filled(ui.max_rect(), 0.0, BACK);
+        let card = || egui::Frame::new().fill(PANEL()).corner_radius(6).inner_margin(8).outer_margin(2);
+        ui.painter().rect_filled(ui.max_rect(), 0.0, BACK());
         egui::Panel::top("top").exact_size(38.0).frame(back.inner_margin(egui::Margin::symmetric(10, 0))).show_separator_line(false).show(ui, |ui| self.top(ui));
         if let Some(a) = &self.alarm {
             egui::Panel::top("alarm").show(ui, |ui| ui.colored_label(Color32::from_rgb(255, 110, 90), a));
@@ -2398,23 +2454,29 @@ fn remember(path: &Path) {
 }
 
 fn style(ctx: &egui::Context) {
+    let p = pal();
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
-    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_theme(if p.light { egui::Theme::Light } else { egui::Theme::Dark });
     ctx.all_styles_mut(|s| {
         let v = &mut s.visuals;
-        *v = egui::Visuals::dark();
-        v.panel_fill = PANEL;
-        v.window_fill = PANEL;
-        v.extreme_bg_color = Color32::from_rgb(28, 28, 28);
-        v.selection.bg_fill = Color32::from_rgb(0, 122, 130);
-        v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+        *v = if p.light { egui::Visuals::light() } else { egui::Visuals::dark() };
+        v.panel_fill = p.panel;
+        v.window_fill = p.panel;
+        v.extreme_bg_color = p.field;
+        v.selection.bg_fill = p.accent.gamma_multiply(if p.light { 0.35 } else { 0.55 });
+        v.selection.stroke = Stroke::new(1.0, p.accent);
         v.slider_trailing_fill = true;
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(46, 46, 51));
-        for (w, gray) in [(&mut v.widgets.inactive, 46), (&mut v.widgets.hovered, 60), (&mut v.widgets.active, 72), (&mut v.widgets.open, 56)] {
-            (w.weak_bg_fill, w.bg_fill) = (Color32::from_gray(gray), Color32::from_gray(gray + 8));
-            (w.bg_stroke, w.expansion) = (Stroke::NONE, 0.0);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, if p.light { Color32::from_gray(206) } else { Color32::from_gray(46) });
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
+        // Control fills: a touch off the panel, lighter on hover in light mode and brighter in dark.
+        let base: i32 = if p.light { 230 } else { p.panel.r() as i32 + 14 };
+        for (w, d) in [(&mut v.widgets.inactive, 0i32), (&mut v.widgets.hovered, 12), (&mut v.widgets.active, 22), (&mut v.widgets.open, 8)] {
+            let g = (if p.light { base - d } else { base + d }).clamp(0, 255) as u8;
+            let g2 = (if p.light { base - d - 8 } else { base + d + 8 }).clamp(0, 255) as u8;
+            (w.weak_bg_fill, w.bg_fill) = (Color32::from_gray(g), Color32::from_gray(g2));
+            (w.bg_stroke, w.expansion, w.fg_stroke) = (Stroke::NONE, 0.0, Stroke::new(1.0, p.text));
         }
-        v.override_text_color = Some(Color32::from_rgb(202, 202, 202));
+        v.override_text_color = Some(p.text);
         s.spacing.item_spacing = vec2(6.0, 5.0);
         s.spacing.button_padding = vec2(8.0, 4.0);
     });
