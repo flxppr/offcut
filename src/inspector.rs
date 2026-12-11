@@ -41,6 +41,7 @@ fn help(ui: &mut egui::Ui) {
         ("Space", "Play or pause"),
         ("S", "Split"),
         ("Q / W", "Trim start / end to playhead"),
+        ("K", "Add or remove a keyframe"),
         ("Delete", "Delete"),
         ("Shift Delete", "Delete and close the gap"),
         ("← →", "One frame (Shift: ten)"),
@@ -450,13 +451,7 @@ fn animated(ui: &mut egui::Ui, name: &str, a: &mut Anim, t: f64, frame: f64, sca
         let here = a.key_near(t, tol);
         if diamond(ui, here.is_some(), !a.keys.is_empty()).clicked() {
             match here {
-                Some(i) => {
-                    // Taking the last key away must not make the picture jump.
-                    let gone = a.keys.remove(i);
-                    if a.keys.is_empty() {
-                        a.base = gone.v;
-                    }
-                }
+                Some(_) => a.remove_key(t, tol),
                 None => a.put_key(t, a.at(t), tol),
             }
         }

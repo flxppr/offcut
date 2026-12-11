@@ -550,6 +550,20 @@ impl App {
         self.project.clip_mut(c.id).unwrap().muted = true;
         self.place(sound, TrackKind::Audio, None);
     }
+    fn toggle_key(&mut self) {
+        let (t, tol) = (self.playhead, self.project.frame() / 2.0);
+        let Some(id) = self.focus().filter(|c| c.start <= t + 1e-6 && c.end() >= t - 1e-6).map(|c| c.id) else { return self.say("Put the playhead on a clip first.") };
+        let sound = self.project.find(id).is_some_and(|(i, _)| self.project.tracks[i].kind == TrackKind::Audio);
+        let c = self.project.clip_mut(id).unwrap();
+        c.toggle_key(t - c.start, tol, sound);
+        self.selection = vec![id];
+    }
+    /// The keyframe before or after the playhead, on the clip being worked on.
+    fn key_beside(&self, back: bool) -> Option<f64> {
+        let (c, gap) = (self.focus()?, self.project.frame() / 2.0);
+        let mut times = c.key_times().into_iter().map(|t| c.start + t);
+        if back { times.rfind(|t| *t < self.playhead - gap) } else { times.find(|t| *t > self.playhead + gap) }
+    }
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -573,6 +587,18 @@ impl App {
             }
             if icons::button(ui, icons::DELETE, "Delete", some, false) {
                 self.delete(false);
+            }
+            ui.separator();
+            let (back, next) = (self.key_beside(true), self.key_beside(false));
+            let here = self.focus().is_some_and(|c| c.has_key(self.playhead - c.start, self.project.frame() / 2.0));
+            if icons::button(ui, icons::KEY_BACK, "Previous keyframe", back.is_some(), false) {
+                self.seek(back.unwrap());
+            }
+            if icons::button(ui, icons::KEYFRAME, if here { "Remove keyframe (K)" } else { "Add keyframe (K)" }, any, here) {
+                self.toggle_key();
+            }
+            if icons::button(ui, icons::KEY_NEXT, "Next keyframe", next.is_some(), false) {
+                self.seek(next.unwrap());
             }
             ui.separator();
             if icons::button(ui, icons::FREEZE, "Freeze the picture here", any, false) {
@@ -903,6 +929,9 @@ impl App {
         }
         if hit(none, K::S) {
             self.split();
+        }
+        if hit(none, K::K) {
+            self.toggle_key();
         }
         if hit(none, K::Q) {
             self.trim_to_playhead(true);

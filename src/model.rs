@@ -82,6 +82,15 @@ impl Anim {
             self.put_key(t, v, tol);
         }
     }
+    pub fn remove_key(&mut self, t: f64, tol: f64) {
+        if let Some(i) = self.key_near(t, tol) {
+            let gone = self.keys.remove(i);
+            // Taking the last key away must not make the picture jump.
+            if self.keys.is_empty() {
+                self.base = gone.v;
+            }
+        }
+    }
     pub fn put_key(&mut self, t: f64, v: f64, tol: f64) {
         if let Some(i) = self.key_near(t, tol) {
             self.keys[i].v = v;
@@ -527,6 +536,40 @@ impl Clip {
     }
     pub fn anims_mut(&mut self) -> [&mut Anim; 7] {
         [&mut self.speed, &mut self.x, &mut self.y, &mut self.scale, &mut self.rotation, &mut self.opacity, &mut self.volume]
+    }
+    /// What a keyframe of the whole clip holds on to.
+    fn keyed(&mut self, sound: bool) -> Vec<&mut Anim> {
+        if sound { vec![&mut self.volume] } else { vec![&mut self.x, &mut self.y, &mut self.scale, &mut self.rotation, &mut self.opacity] }
+    }
+    /// The moments that have keyframes, in order.
+    pub fn key_times(&self) -> Vec<f64> {
+        let all = [&self.speed, &self.x, &self.y, &self.scale, &self.rotation, &self.opacity, &self.volume];
+        let mut t: Vec<f64> = all.into_iter().flat_map(|a| &a.keys).map(|k| k.t).filter(|t| *t >= -1e-6 && *t <= self.dur + 1e-6).collect();
+        t.sort_by(f64::total_cmp);
+        t.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+        t
+    }
+    pub fn has_key(&self, t: f64, tol: f64) -> bool {
+        self.key_times().iter().any(|k| (k - t).abs() < tol)
+    }
+    /// Holds on to where the clip is at `t`, or lets go when it already does.
+    pub fn toggle_key(&mut self, t: f64, tol: f64, sound: bool) {
+        if self.has_key(t, tol) {
+            self.anims_mut().into_iter().for_each(|a| a.remove_key(t, tol));
+        } else {
+            self.keyed(sound).into_iter().for_each(|a| a.put_key(t, a.at(t), tol));
+        }
+    }
+    /// Moves every keyframe at `from` to `to`.
+    pub fn move_keys(&mut self, from: f64, to: f64, tol: f64) {
+        for a in self.anims_mut() {
+            if let Some(i) = a.key_near(from, tol) {
+                let k = a.keys.remove(i);
+                a.keys.retain(|other| (other.t - to).abs() >= tol);
+                let i = a.keys.partition_point(|other| other.t < to);
+                a.keys.insert(i, Key { t: to, ..k });
+            }
+        }
     }
     /// Moves the left edge to `start` and keeps everything else where it is on screen.
     pub fn trim_left(&mut self, start: f64) {

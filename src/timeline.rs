@@ -42,12 +42,16 @@ struct Drag {
     /// The second an edge is stuck to right now.
     snapped: Option<f64>,
 }
+/// How far above the bottom of a clip its keyframes are.
+const KEY_UP: f32 = 6.0;
 #[derive(Clone, Copy, PartialEq)]
 enum What {
     Scrub,
     Move,
     Left(u64),
     Right(u64),
+    /// The keyframes of a clip at this second of it.
+    Key(u64, f64),
     Box(Pos2),
 }
 
@@ -132,7 +136,10 @@ fn hit(app: &App, rows: &[(usize, f32, f32)], pos: Pos2) -> Option<(u64, usize, 
     let c = tr.clips.iter().find(|c| to_x(app, c.start) <= pos.x && pos.x < to_x(app, c.end()))?;
     let (a, b) = (to_x(app, c.start), to_x(app, c.end()));
     let grip = REACH.min((b - a) / 4.0);
+    let bottom = rows.iter().find(|r| r.0 == i).map_or(0.0, |r| r.1 + r.2);
+    let key = c.key_times().into_iter().find(|t| (to_x(app, c.start + t) - pos.x).abs() <= 6.0 && (bottom - KEY_UP - pos.y).abs() <= 6.0);
     let what = match pos.x {
+        _ if key.is_some() => What::Key(c.id, key.unwrap()),
         x if x < a + grip => What::Left(c.id),
         x if x > b - grip => What::Right(c.id),
         _ => What::Move,
@@ -257,6 +264,12 @@ fn drag(app: &mut App, d: &mut Drag, pos: Pos2, rows: &[(usize, f32, f32)], free
             let f = app.project.frame();
             let e = app.project.snap(d.snapped.unwrap_or(t)).min(next).min(c.start + d.before.max_dur(c)).max(c.start + f);
             app.project.clip_mut(id).unwrap().dur = e - c.start;
+        }
+        What::Key(id, from) => {
+            let Some(mut c) = d.before.clip(id).cloned() else { return };
+            let to = app.project.snap(t - c.start).clamp(0.0, c.dur);
+            c.move_keys(from, to, app.project.frame() / 2.0);
+            *app.project.clip_mut(id).unwrap() = c;
         }
         What::Move => move_clips(app, d, t, pos, rows, free),
     }
@@ -439,9 +452,9 @@ fn clip(app: &App, ui: &egui::Ui, lanes: Rect, rect: Rect, tr: &Track, c: &Clip)
             p.vline(x, rect.top() + 15.0..=rect.top() + 22.0, Stroke::new(1.0, ACCENT));
         }
     }
-    for k in [&c.speed, &c.x, &c.y, &c.scale, &c.rotation, &c.opacity, &c.volume].into_iter().flat_map(|a| &a.keys) {
-        let at = pos2(to_x(app, c.start + k.t), rect.bottom() - 6.0);
-        let d = 3.5;
+    for t in c.key_times() {
+        let at = pos2(to_x(app, c.start + t), rect.bottom() - KEY_UP);
+        let d = 4.5;
         let pts = vec![at - vec2(d, 0.0), at - vec2(0.0, d), at + vec2(d, 0.0), at + vec2(0.0, d)];
         p.add(egui::Shape::convex_polygon(pts, Color32::WHITE, Stroke::new(1.0, Color32::BLACK)));
     }
