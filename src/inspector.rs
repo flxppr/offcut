@@ -987,15 +987,15 @@ fn mask(ui: &mut egui::Ui, m: &mut Option<Mask>) {
         (MaskShape::Heart, "Heart"),
     ];
     let mut shape = m.map(|m| m.shape);
-    row(ui, "Shape", |ui| {
-        let now = SHAPES.iter().find(|s| Some(s.0) == shape).map_or("None", |s| s.1);
-        egui::ComboBox::from_id_salt("mask").selected_text(now).show_ui(ui, |ui| {
-            ui.selectable_value(&mut shape, None, "None");
-            for (s, name) in SHAPES {
-                ui.selectable_value(&mut shape, Some(s), name);
+    ui.horizontal_wrapped(|ui| {
+        for (s, name) in std::iter::once((None, "None")).chain(SHAPES.map(|s| (Some(s.0), s.1))) {
+            let look = egui::Button::selectable(shape == s, name).min_size(vec2(74.0, 28.0)).frame_when_inactive(true);
+            if ui.add(look).clicked() {
+                shape = s;
             }
-        });
+        }
     });
+    ui.add_space(4.0);
     let fresh = Mask { shape: MaskShape::Circle, x: 0.0, y: 0.0, w: 0.5, h: 0.5, turn: 0.0, feather: 0.0, invert: false };
     *m = shape.map(|shape| Mask { shape, ..m.unwrap_or(fresh) });
     if let Some(m) = m {

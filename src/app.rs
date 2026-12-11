@@ -2021,7 +2021,7 @@ impl App {
         }
         let Some(mut form) = self.export.take() else { return };
         let mut keep = true;
-        egui::Modal::new(egui::Id::unique("export")).show(ctx, |ui| {
+        let shown = egui::Modal::new(egui::Id::unique("export")).show(ctx, |ui| {
             ui.set_width(340.0);
             ui.heading("Export");
             ui.add_space(8.0);
@@ -2030,6 +2030,7 @@ impl App {
                 None => keep = self.export_form(ui, &mut form),
             }
         });
+        keep &= form.running.is_some() || !shown.should_close();
         if keep {
             self.export = Some(form);
         }
