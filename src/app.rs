@@ -89,6 +89,17 @@ enum Then {
     Quit,
 }
 
+/// What is being dragged on the picture, and how it was before.
+#[derive(Clone, Copy)]
+enum Grip {
+    /// A clip, by its place.
+    Move(u64, f64, f64),
+    /// By a corner: its size, and how far the pointer was from its middle.
+    Size(u64, f64, f32),
+    /// By the handle that turns it: its turn, and where around the middle the pointer was.
+    Turn(u64, f64, f32),
+}
+
 /// What can be opened from the start screen.
 struct Home {
     recent: Vec<PathBuf>,
@@ -120,8 +131,7 @@ pub struct App {
     comp: Compositor,
     gpu: eframe::egui_wgpu::RenderState,
     preview: Option<(egui::TextureId, eframe::wgpu::Texture)>,
-    /// The clip being moved on the picture, and where it was.
-    preview_drag: Option<(u64, f64, f64)>,
+    preview_drag: Option<Grip>,
 
     pub tab: Tab,
     /// Which group on the tab is open.
@@ -1721,7 +1731,36 @@ impl App {
         {
             self.selection = under(pos).map(|b| b.0).into_iter().collect();
         }
+        // The corners of what is selected, and the handle that turns it.
+        let corners = |b: &(u64, egui::Pos2, egui::Vec2, f32)| {
+            let rot = egui::emath::Rot2::from_angle(b.3);
+            [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(x, y)| b.1 + rot * vec2(x * b.2.x, y * b.2.y))
+        };
+        let knob = |b: &(u64, egui::Pos2, egui::Vec2, f32)| {
+            let at = |gap: f32| b.1 + egui::emath::Rot2::from_angle(b.3) * vec2(0.0, b.2.y / 2.0 + gap);
+            if stage.shrink(6.0).contains(at(22.0)) { at(22.0) } else { at(-22.0) }
+        };
+        let picked = boxes.iter().find(|b| self.selection.first() == Some(&b.0) && !self.locked(b.0)).copied();
+        let grab = |pos: egui::Pos2| {
+            let b = picked?;
+            let c = self.project.clip(b.0)?;
+            let (l, d) = (t - c.start, pos - b.1);
+            if corners(&b).iter().any(|at| at.distance(pos) <= 9.0) {
+                return Some(Grip::Size(b.0, c.scale.at(l), d.length().max(1.0)));
+            }
+            (knob(&b).distance(pos) <= 10.0).then(|| Grip::Turn(b.0, c.rotation.at(l), d.angle()))
+        };
+        match r.hover_pos().filter(|_| !r.dragged()).and_then(grab) {
+            Some(Grip::Turn(..)) => ui.ctx().set_cursor_icon(egui::CursorIcon::Grab),
+            Some(_) => ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe),
+            None => {}
+        }
         if r.drag_started()
+            && let Some(pos) = ui.input(|i| i.pointer.press_origin())
+            && let Some(g) = grab(pos)
+        {
+            self.preview_drag = Some(g);
+        } else if r.drag_started()
             && let Some(pos) = ui.input(|i| i.pointer.press_origin())
         {
             // What is selected moves, even when something else is in front of it.
@@ -1729,20 +1768,43 @@ impl App {
             self.preview_drag = None;
             if let Some(c) = hit.and_then(|b| self.project.clip(b.0)).filter(|c| !self.locked(c.id)) {
                 let l = t - c.start;
-                self.preview_drag = Some((c.id, c.x.at(l), c.y.at(l)));
+                self.preview_drag = Some(Grip::Move(c.id, c.x.at(l), c.y.at(l)));
                 self.selection = vec![c.id];
             }
         }
         let tol = self.project.frame() / 2.0;
+        // Lines it sticks to, as shares of the canvas.
+        let (mut line_x, mut line_y) = (None, None);
         if r.dragged()
-            && let Some((id, x, y)) = self.preview_drag
+            && let Some(grip) = self.preview_drag
+            && let Grip::Move(id, ..) | Grip::Size(id, ..) | Grip::Turn(id, ..) = grip
+            && let Some(b) = boxes.iter().find(|b| b.0 == id)
+            && let Some(pos) = r.interact_pointer_pos()
             && let Some(c) = self.project.clip_mut(id)
         {
-            let d = r.total_drag_delta().unwrap_or_default();
-            let pull = |v: f64| if v.abs() < 0.01 { 0.0 } else { v }; // sticks to the middle
             let l = t - c.start;
-            c.x.set(l, pull(x + d.x as f64 / cw), tol);
-            c.y.set(l, pull(y + d.y as f64 / ch), tol);
+            match grip {
+                Grip::Move(_, x, y) => {
+                    let d = r.total_drag_delta().unwrap_or_default();
+                    // The middle and the edges.
+                    let pull = |v: f64, half: f64| [(0.0, 0.5), (half - 0.5, 0.0), (0.5 - half, 1.0)].into_iter().find(|to| (to.0 - v).abs() < 0.01).map_or((v, None), |to| (to.0, Some(to.1)));
+                    let (x, at_x) = pull(x + d.x as f64 / cw, b.2.x as f64 / cw / 2.0);
+                    let (y, at_y) = pull(y + d.y as f64 / ch, b.2.y as f64 / ch / 2.0);
+                    (line_x, line_y) = (at_x, at_y);
+                    c.x.set(l, x, tol);
+                    c.y.set(l, y, tol);
+                }
+                Grip::Size(_, size, far) => {
+                    let to = (size * ((pos - b.1).length() / far) as f64).clamp(0.01, 20.0);
+                    c.scale.set(l, if (to - 1.0).abs() < 0.015 { 1.0 } else { to }, tol);
+                }
+                Grip::Turn(_, turn, angle) => {
+                    let by = ((pos - b.1).angle() - angle).to_degrees() as f64;
+                    let to = turn + (by + 540.0).rem_euclid(360.0) - 180.0;
+                    let straight = (to / 45.0).round() * 45.0;
+                    c.rotation.set(l, if (to - straight).abs() < 3.0 { straight } else { to }, tol);
+                }
+            }
         }
         let wheel = ui.input(|i| i.smooth_scroll_delta.y);
         if r.hovered()
@@ -1756,10 +1818,22 @@ impl App {
         }
         let p = ui.painter_at(stage);
         p.rect_stroke(canvas, 0.0, Stroke::new(1.0, Color32::from_gray(50)), StrokeKind::Outside);
-        for (_, c, s, a) in boxes.iter().filter(|b| self.selection.contains(&b.0)) {
-            let rot = egui::emath::Rot2::from_angle(*a);
-            let pts = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(x, y)| *c + rot * vec2(x * s.x, y * s.y));
-            p.add(egui::Shape::closed_line(pts.to_vec(), Stroke::new(1.5, ACCENT)));
+        for b in boxes.iter().filter(|b| self.selection.contains(&b.0)) {
+            p.add(egui::Shape::closed_line(corners(b).to_vec(), Stroke::new(1.5, ACCENT)));
+        }
+        if let Some(b) = picked.filter(|_| !self.playing) {
+            for at in corners(&b) {
+                p.circle(at, 4.5, Color32::WHITE, Stroke::new(1.0, Color32::from_black_alpha(160)));
+            }
+            p.circle(knob(&b), 8.0, Color32::WHITE, Stroke::new(1.0, Color32::from_black_alpha(160)));
+            icons::paint(&p, icons::ROTATE, knob(&b), 11.0, Color32::BLACK);
+        }
+        let guide = Stroke::new(1.0, Color32::from_rgb(255, 90, 160));
+        if let Some(x) = line_x {
+            p.vline(canvas.left() + canvas.width() * x, canvas.y_range(), guide);
+        }
+        if let Some(y) = line_y {
+            p.hline(canvas.x_range(), canvas.top() + canvas.height() * y, guide);
         }
     }
 
