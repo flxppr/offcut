@@ -8,18 +8,18 @@ A small, fast video editor in Rust. One 11 MB program, no account, no cloud, no 
 
 - **Familiar:** the panels, names and shortcuts are where CapCut users expect them, magnetic main track included
 - **CapCut projects:** on the start screen, or Menu, Open from CapCut. Cuts, keyframes, text, speed, crops and colours come along; what does not is listed
-- **Cutting:** as many tracks as you like, split, trim, ripple delete, snapping, freeze frame, reverse, swap a clip's file, copy a clip's look, undo
-- **Effects:** 33 of them, from glitch and VHS to light leaks and kaleidoscope, up to four on a clip
-- **Filters:** 24 looks, sliders for everything from exposure to hue, curves, and one colour at a time
-- **Transitions:** 38, from the button on every cut, between two videos or two halves of one; drag their end to make them longer
-- **Keyframes:** press K, move the playhead, change something; for place, size, sound, speed, effects, filters, colours, crop and masks. Drag the diamonds to retime them, right-click them to copy them or for bounce and spring, or draw the curve yourself
+- **Cutting:** as many tracks as you like, split, trim, ripple delete, snapping, groups, markers, splitting at scene cuts, freeze frame, reverse, swap a clip's file, copy a clip's look, undo
+- **Effects:** 47 of them, from glitch and VHS to light leaks and kaleidoscope, up to four on a clip
+- **Filters:** 24 looks, color tables (.cube), sliders for everything from exposure to hue, curves, color wheels, and one color at a time
+- **Transitions:** 47, from the button on every cut, between two videos or two halves of one; drag their end to make them longer
+- **Keyframes:** press K, move the playhead, change something; for place, size, sound, speed, effects, filters, colours, crop and masks. Drag the diamonds to retime them, right-click them to copy them or for bounce and spring, or draw the curve yourself. Motion blur smears whatever moves
 - **Animation:** ways in, ways out and loops for anything on screen
-- **Text:** 18 styles with glow, outline, shading and boxes, any installed font, typewriter, SRT captions
+- **Text:** 18 styles with glow, outline, shading and boxes, any installed font, curved text, typewriter, word by word, karaoke, SRT captions in and out
 - **Stickers:** emoji in colour, shapes and backgrounds
-- **Sound:** 20 sound effects, 11 voice changers, noise removal, recording, music that gets out of the way, beat marks, and cutting a clip on every beat
-- **Speed:** from 0.05× to 100×, with ready-made curves and smooth slow motion
-- **Picture:** motion tracking, green screen, masks, crop, stretching, blend modes, stabilizing, adjustment layers, blurred backgrounds
-- **Export:** MP4 up to 4K and 60 fps, on the graphics card where there is one, GIF, MP3 or a single frame
+- **Sound:** 20 sound effects, 11 voice changers, noise removal, loudness, recording, fades and volume you drag on the timeline, music that gets out of the way, beat marks, and cutting a clip on every beat
+- **Speed:** from 0.05× to 100×, with ready-made curves, ones you draw, and smooth slow motion
+- **Picture:** handles to size and turn things right on the picture, motion tracking, green screen, six masks, crop, stretching, 14 blend modes, stabilizing, adjustment layers, blurred backgrounds
+- **Export:** MP4 or MOV up to 4K and 60 fps, in H.264, HEVC or AV1, on the graphics card where there is one, GIF, MP3 or a single frame
 
 Every tile in the library is drawn by the code that draws your video. Point at one to see it move.
 
