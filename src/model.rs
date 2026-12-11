@@ -529,6 +529,9 @@ named! {
         WipeUp = "Wipe up", Diagonal = "Diagonal", Circle = "Circle", Clock = "Clock", Blinds = "Blinds", Doors = "Doors",
         Slide = "Slide", SlideUp = "Slide up", Cover = "Cover", Drop = "Drop in", Whip = "Whip pan", Squeeze = "Squeeze",
         Zoom = "Zoom", Punch = "Punch in", Spin = "Spin", Flip = "Flip", Glitch = "Glitch", Mosaic = "Mosaic", Strobe = "Strobe",
+        WipeLeft = "Wipe left", WipeDown = "Wipe down", Diamond = "Diamond", Shutters = "Shutters", Checkers = "Checkers",
+        SlideRight = "Slide right", SlideDown = "Slide down", WhipUp = "Whip up", PullOut = "Pull out", Shake = "Shake",
+        Swing = "Swing", Stretch = "Stretch", Glow = "Glow", Pop = "Pop",
     }
 }
 named! {
@@ -913,6 +916,11 @@ pub enum Reveal {
     Clock,
     Blinds,
     Doors,
+    Left,
+    Down,
+    Diamond,
+    Shutters,
+    Checkers,
 }
 
 /// One picture to draw, with everything that changes over time worked out.
@@ -1278,6 +1286,13 @@ fn cross(kind: TransitionKind, p: f64, old: Option<&mut Layer>, new: &mut Layer)
     // Most there in the middle.
     let mid = (p * std::f64::consts::PI).sin();
     let half = if p < 0.5 { 0.0 } else { 1.0 };
+    let shake = |l: &mut Layer| {
+        l.x += 0.05 * mid * (p * 61.0).sin();
+        l.y += 0.05 * mid * (p * 47.0).cos();
+        l.rotation += 4.0 * mid * (p * 53.0).sin();
+        // Or its edges would show.
+        l.scale *= 1.0 + 0.3 * mid;
+    };
     match kind {
         T::Crossfade => new.opacity *= p,
         T::DipToBlack => new.opacity *= (p * 2.0 - 1.0).max(0.0),
@@ -1330,6 +1345,47 @@ fn cross(kind: TransitionKind, p: f64, old: Option<&mut Layer>, new: &mut Layer)
             new.opacity *= half;
             new.mosaic += mid;
         }
+        T::WipeLeft => new.reveal = (e, Reveal::Left),
+        T::WipeDown => new.reveal = (e, Reveal::Down),
+        T::Diamond => new.reveal = (e, Reveal::Diamond),
+        T::Shutters => new.reveal = (e, Reveal::Shutters),
+        T::Checkers => new.reveal = (e, Reveal::Checkers),
+        T::SlideRight => new.x -= 1.0 - e,
+        T::SlideDown => new.y -= 1.0 - e,
+        T::WhipUp => {
+            new.y += 1.0 - e;
+            new.blur += mid * 0.8;
+        }
+        T::PullOut => {
+            new.opacity *= (p * 2.5).min(1.0);
+            new.scale *= 1.0 + 1.5 * (1.0 - e);
+            new.blur += mid * 0.5;
+        }
+        T::Shake => {
+            new.opacity *= half;
+            shake(new);
+        }
+        T::Swing => {
+            new.opacity *= half;
+            new.rotation -= 40.0 * (1.0 - e);
+            // Enough to cover the corners while it is turned.
+            new.scale *= 2.3 - 1.3 * e;
+            new.blur += mid * 0.4;
+        }
+        T::Stretch => {
+            new.opacity *= half;
+            new.stretch *= 1.0 + 3.0 * (1.0 - e);
+            new.blur += mid * 0.4;
+        }
+        T::Glow => {
+            new.opacity *= p;
+            new.flash = mid * 0.8;
+            new.blur += mid * 0.8;
+        }
+        T::Pop => {
+            new.opacity *= (p * 8.0).min(1.0);
+            new.scale *= Ease::Back.apply(p).max(0.001);
+        }
         T::Strobe => new.opacity *= if p > 0.85 || (p * 10.0) as u32 % 2 == 1 { 1.0 } else { 0.0 },
     }
     let Some(old) = old else { return };
@@ -1363,6 +1419,26 @@ fn cross(kind: TransitionKind, p: f64, old: Option<&mut Layer>, new: &mut Layer)
         }
         T::Glitch => old.glitch += mid,
         T::Mosaic => old.mosaic += mid,
+        T::SlideRight => old.x += e,
+        T::SlideDown => old.y += e,
+        T::WhipUp => {
+            old.y -= e;
+            old.blur += mid * 0.8;
+        }
+        T::Shake => shake(old),
+        T::Swing => {
+            old.rotation += 40.0 * e;
+            old.scale *= 1.0 + 1.3 * e;
+            old.blur += mid * 0.4;
+        }
+        T::Stretch => {
+            old.stretch *= 1.0 + 3.0 * e;
+            old.blur += mid * 0.4;
+        }
+        T::Glow => {
+            old.flash = mid * 0.8;
+            old.blur += mid * 0.8;
+        }
         _ => {}
     }
 }
@@ -1678,7 +1754,7 @@ mod tests {
                 done.push((what, id, at));
                 match what {
                     0 | 1 => _ = p.split(id, at),
-                    2..=4 => p.set_transition(id, Some(Transition::new(TransitionKind::ALL[dice(24) as usize], 0.1 + dice(20) as f64 / 10.0))),
+                    2..=4 => p.set_transition(id, Some(Transition::new(TransitionKind::ALL[dice(TransitionKind::ALL.len() as u64) as usize], 0.1 + dice(20) as f64 / 10.0))),
                     5 => p.set_transition(id, None),
                     6 => p.delete(id, dice(2) == 0),
                     7 if at > start + 1e-6 && at < start + dur - 1e-6 => p.clip_mut(id).unwrap().trim_left(at),

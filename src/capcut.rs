@@ -510,6 +510,9 @@ fn transition(name: &str) -> TransitionKind {
     use TransitionKind as T;
     let name = name.to_lowercase();
     let kinds = [
+        ("wipe left", T::WipeLeft), ("wipe down", T::WipeDown), ("slide right", T::SlideRight), ("slide down", T::SlideDown), ("pull down", T::SlideDown),
+        ("pull out", T::PullOut), ("zoom out", T::PullOut), ("shake", T::Shake), ("swing", T::Swing), ("stretch", T::Stretch), ("glow", T::Glow),
+        ("diamond", T::Diamond), ("checker", T::Checkers), ("pop", T::Pop),
         ("black", T::DipToBlack), ("white", T::DipToWhite), ("flash", T::DipToWhite), ("blur", T::Blur), ("glitch", T::Glitch), ("mosaic", T::Mosaic),
         ("pixel", T::Mosaic), ("spin", T::Spin), ("rotat", T::Spin), ("flip", T::Flip), ("page", T::Flip), ("clock", T::Clock), ("blind", T::Blinds),
         ("shutter", T::Blinds), ("door", T::Doors), ("circle", T::Circle), ("iris", T::Circle), ("whip", T::Whip), ("wipe up", T::WipeUp), ("wipe", T::Wipe),

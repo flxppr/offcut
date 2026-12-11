@@ -150,6 +150,15 @@ fn revealed(s: vec2f) -> f32 {
         case 4u: { x = fract(atan2(d.x, -d.y) / TAU + 1.0); }
         case 5u: { x = fract(s.x * 8.0); }
         case 6u: { x = abs(d.x) * 2.0; }
+        case 7u: { x = 1.0 - s.x; }
+        case 8u: { x = s.y; }
+        case 9u: { x = abs(d.x) + abs(d.y); }
+        case 10u: { x = fract(s.y * 6.0); }
+        case 11u: {
+            let at = s * vec2f(8.0, 8.0 / L.how.w);
+            let odd = (i32(floor(at.x)) + i32(floor(at.y))) & 1;
+            x = (fract(at.x) + f32(odd)) * 0.5;
+        }
         default: {}
     }
     return 1.0 - smoothstep(a - 0.004, a + 0.004, x);

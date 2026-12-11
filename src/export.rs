@@ -414,6 +414,25 @@ mod tests {
     }
 
     #[test]
+    fn transitions_never_show_the_edges() {
+        let mut comp = Compositor::headless().unwrap();
+        let mut p = Project { width: 192, height: 108, ..Default::default() };
+        let white = |id, start| Clip::new(id, Source::Fill(Fill { top: [255; 4], bottom: [255; 4], aspect: None }), start, 4.0);
+        p.tracks[0].insert(white(1, 0.0));
+        p.tracks[0].insert(white(2, 4.0));
+        use TransitionKind as T;
+        for kind in [T::PullOut, T::Shake, T::Swing, T::Stretch, T::WhipUp, T::SlideRight, T::SlideDown] {
+            p.clip_mut(2).unwrap().transition = Some(Transition::new(kind, 1.0));
+            for i in 1..20 {
+                let n = ninths(&mut comp, &p, 4.0 + i as f64 / 20.0);
+                let dark = n.into_iter().fold(255.0, f64::min);
+                // White is 235 here. Where two pictures meet, one soft line of pixels is fine.
+                assert!(dark > 230.0, "{kind:?} shows black at {i}: {n:?}");
+            }
+        }
+    }
+
+    #[test]
     fn animations_end_at_rest() {
         let mut comp = Compositor::headless().unwrap();
         let mut p = still_life();
