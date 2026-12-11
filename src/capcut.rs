@@ -601,6 +601,21 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs CapCut projects on this computer"]
+    fn every_project_here_opens() {
+        let mut lost = std::collections::BTreeMap::new();
+        for (name, file) in projects() {
+            let (p, l) = load(&file).unwrap_or_else(|e| panic!("{name}: {e}"));
+            l.into_iter().for_each(|l| *lost.entry(l).or_insert(0) += 1);
+            let clips: Vec<_> = p.tracks.iter().flat_map(|t| &t.clips).collect();
+            let bold = clips.iter().filter(|c| matches!(&c.source, Source::Text(t) if t.bold)).count();
+            let tied = clips.iter().filter(|c| c.group > 0).count();
+            println!("{} clips, {} markers, {tied} grouped, {bold} bold, {} curves", clips.len(), p.marks.len(), clips.iter().filter(|c| !c.speed.keys.is_empty()).count());
+        }
+        println!("{lost:?}");
+    }
+
+    #[test]
     fn capcut_projects_open() {
         let json = serde_json::json!({
             "canvas_config": {"width": 1080, "height": 1921}, "fps": 30.0,
