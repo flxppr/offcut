@@ -73,6 +73,7 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
     let frame = app.project.frame();
     let mut find_beats = false;
     let mut bake = None;
+    let crossing = c.transition;
 
     let name = match (&c.source, &media) {
         (Source::Text(_), _) => "Text".into(),
@@ -265,10 +266,15 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
         }
         Side::Look => look(ui, &mut c.look),
     }
+    // Changing a transition moves clips, so that is done afterwards.
+    let wanted = std::mem::replace(&mut c.transition, crossing);
     if let Some(old) = app.project.clip_mut(id)
         && *old != c
     {
         *old = c;
+    }
+    if wanted != crossing {
+        app.project.set_transition(id, wanted);
     }
     if let Some(what) = bake {
         app.bake(id, what);
@@ -500,7 +506,7 @@ fn transition(ui: &mut egui::Ui, c: &mut Clip) {
             }
         });
     });
-    c.transition = kind.map(|kind| Transition { kind, dur: c.transition.map_or(0.6, |t| t.dur) });
+    c.transition = kind.map(|kind| Transition { kind, ..c.transition.unwrap_or(Transition::new(kind, 0.6)) });
     if let Some(t) = &mut c.transition {
         number(ui, "Lasts", &mut t.dur, 0.05..=max.max(0.05), "s");
     }

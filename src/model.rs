@@ -457,6 +457,14 @@ pub struct Cycle {
 pub struct Transition {
     pub kind: TransitionKind,
     pub dur: f64,
+    /// How much the two clips were pushed together for it.
+    #[serde(default)]
+    pub overlap: f64,
+}
+impl Transition {
+    pub fn new(kind: TransitionKind, dur: f64) -> Self {
+        Self { kind, dur, overlap: 0.0 }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -789,6 +797,41 @@ impl Project {
         self.tracks[ti].insert(right);
         Some(new)
     }
+    /// Starts a clip with a transition, or with none.
+    ///
+    /// Both clips have to be seen at once. Where the first has nothing more to show, or would go on to show
+    /// exactly what the second one does because they were one clip before, they are pushed together.
+    pub fn set_transition(&mut self, id: u64, new: Option<Transition>) {
+        let Some((ti, ci)) = self.find(id) else { return };
+        let frame = self.frame();
+        let touching = ci > 0 && (self.tracks[ti].clips[ci - 1].end() - self.tracks[ti].clips[ci].start).abs() < 1e-3;
+        let push = |clips: &mut [Clip], by: f64| {
+            if touching {
+                clips[ci - 1].dur -= by;
+                clips[ci..].iter_mut().for_each(|c| c.start -= by);
+            }
+        };
+        if let Some(old) = self.tracks[ti].clips[ci].transition.take() {
+            push(&mut self.tracks[ti].clips, -old.overlap);
+        }
+        let Some(mut t) = new else { return };
+        t.dur = self.snap(t.dur).clamp(frame, self.snap(self.tracks[ti].clips[ci].dur).max(frame));
+        t.overlap = 0.0;
+        if touching {
+            let (a, b) = (&self.tracks[ti].clips[ci - 1], &self.tracks[ti].clips[ci]);
+            let same = matches!(a.source, Source::Media(_)) && a.source == b.source && (a.src_at(a.dur) - b.src_in).abs() < frame * 2.0;
+            if same || self.max_dur(a) - a.dur < t.dur {
+                // Something has to be left of the first one.
+                t.dur = t.dur.min(a.dur - frame);
+                if t.dur < frame {
+                    return;
+                }
+                t.overlap = t.dur;
+                push(&mut self.tracks[ti].clips, t.overlap);
+            }
+        }
+        self.tracks[ti].clips[ci].transition = Some(t);
+    }
     /// Removes a clip. `ripple` pulls everything after it on the track to the left.
     pub fn delete(&mut self, id: u64, ripple: bool) {
         if let Some((t, c)) = self.find(id) {
@@ -1113,11 +1156,51 @@ mod tests {
         let mut p = project();
         let r = p.split(2, 3.0).unwrap();
         assert_eq!(p.layers(3.1).len(), 1);
-        p.clip_mut(r).unwrap().transition = Some(Transition { kind: TransitionKind::Crossfade, dur: 1.0 });
+        p.clip_mut(r).unwrap().transition = Some(Transition::new(TransitionKind::Crossfade, 1.0));
         let l = p.layers(3.5);
         assert_eq!((l.len(), l[0].clip.id, l[1].clip.id), (2, 2, r));
         assert!((l[1].opacity - 0.5).abs() < 1e-9);
         assert_eq!(p.layers(4.5).len(), 1);
+    }
+
+    #[test]
+    fn a_transition_between_split_pieces_overlaps_them() {
+        let mut p = project();
+        let r = p.split(2, 3.0).unwrap();
+        let r2 = p.split(r, 4.0).unwrap();
+        let before = p.clone();
+        let t = |dur| Some(Transition::new(TransitionKind::Wipe, dur));
+        p.set_transition(r, t(0.5));
+        let (a, b, c) = (p.clip(2).unwrap(), p.clip(r).unwrap(), p.clip(r2).unwrap());
+        assert_eq!((a.end(), b.start, b.end(), c.start), (2.5, 2.5, 3.5, 3.5), "what follows moves up too");
+        let l = p.layers(2.75);
+        let at = |l: &Layer| l.clip.src_at(l.local);
+        assert!((at(&l[1]) - at(&l[0]) - 0.5).abs() < 1e-6, "the two show different moments");
+        p.set_transition(r, t(1.0)); // longer than the piece would leave
+        assert_eq!(p.clip(2).unwrap().end(), 2.0);
+        p.set_transition(r, t(9.0));
+        assert!(p.clip(2).unwrap().dur > 0.0 && p.validate().is_ok());
+        p.set_transition(r, None);
+        assert!(p == before, "taking it off puts everything back");
+        // Two different pieces with more to show do not need to move.
+        p.clip_mut(r).unwrap().src_in = 6.0;
+        p.set_transition(r, t(0.5));
+        assert_eq!(p.clip(r).unwrap().start, 3.0);
+    }
+
+    #[test]
+    fn keyframes_can_be_added_moved_and_removed() {
+        let mut c = Clip::new(1, Source::Media(1), 0.0, 4.0);
+        c.x.base = 0.2;
+        c.toggle_key(1.0, 0.01, false);
+        c.x.set(3.0, 0.8, 0.01); // dragging the picture later on makes the second one
+        assert!((c.x.at(2.0) - 0.5).abs() < 1e-9);
+        assert_eq!(c.key_times(), [1.0, 3.0]);
+        c.move_keys(3.0, 2.0, 0.01);
+        assert_eq!((c.key_times(), c.x.at(2.0)), (vec![1.0, 2.0], 0.8));
+        c.toggle_key(2.0, 0.01, false);
+        c.toggle_key(1.0, 0.01, false);
+        assert!(c.key_times().is_empty() && (c.x.base, c.scale.base) == (0.2, 1.0));
     }
 
     #[test]

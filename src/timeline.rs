@@ -1,7 +1,7 @@
 //! The timeline: drawing it, and dragging things around on it.
 use crate::app::{ACCENT, App, WHOLE, clock};
 use crate::audio::PEAKS;
-use crate::library::Pick;
+use crate::library::{Pick, Tab};
 use crate::model::*;
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 
@@ -53,6 +53,20 @@ enum What {
     /// The keyframes of a clip at this second of it.
     Key(u64, f64),
     Box(Pos2),
+}
+
+/// The cuts that have room for a button, as (the clip after it, its middle).
+fn cuts(app: &App, rows: &[(usize, f32, f32)]) -> Vec<(u64, Pos2)> {
+    let wide = |c: &Clip| c.dur as f32 * app.view.zoom > 30.0;
+    let video = rows.iter().filter(|r| app.project.tracks[r.0].kind == TrackKind::Video && !app.project.tracks[r.0].locked);
+    let on = |&(i, top, h): &(usize, f32, f32)| {
+        let pairs = app.project.tracks[i].clips.windows(2).filter(|w| (w[0].end() - w[1].start).abs() < 1e-3 && wide(&w[0]) && wide(&w[1]));
+        pairs.map(|w| (w[1].id, pos2(to_x(app, w[1].start), top + h / 2.0))).collect::<Vec<_>>()
+    };
+    video.flat_map(on).collect()
+}
+fn cut_at(app: &App, rows: &[(usize, f32, f32)], pos: Pos2) -> Option<u64> {
+    cuts(app, rows).into_iter().find(|(_, at)| (pos - *at).abs().max_elem() <= 9.0).map(|c| c.0)
 }
 
 /// Track indices from the top of the screen down: video front to back, then sound.
@@ -151,6 +165,8 @@ fn interact(app: &mut App, ui: &egui::Ui, r: &egui::Response, lanes: Rect, rows:
     let shift = ui.input(|i| i.modifiers.shift || i.modifiers.command);
     if let Some(pos) = r.hover_pos().filter(|p| p.y > lanes.top()) {
         match hit(app, rows, pos) {
+            _ if app.view.drag.is_none() && cut_at(app, rows, pos).is_some() => ui.ctx().set_cursor_icon(CursorIcon::PointingHand),
+            Some((_, _, What::Key(..))) => ui.ctx().set_cursor_icon(CursorIcon::PointingHand),
             Some((_, _, What::Left(_) | What::Right(_))) => ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal),
             Some(_) if app.view.drag.is_some() => ui.ctx().set_cursor_icon(CursorIcon::Grabbing),
             _ => {}
@@ -160,7 +176,16 @@ fn interact(app: &mut App, ui: &egui::Ui, r: &egui::Response, lanes: Rect, rows:
     if r.clicked()
         && let Some(pos) = r.interact_pointer_pos()
     {
+        let cut = cut_at(app, rows, pos).filter(|_| pos.y > lanes.top());
         match hit(app, rows, pos).filter(|_| pos.y > lanes.top()) {
+            _ if cut.is_some() => {
+                app.selection = cut.into_iter().collect();
+                (app.tab, app.side) = (Tab::Transitions, crate::inspector::Side::Motion);
+            }
+            Some((id, _, What::Key(_, t))) => {
+                app.selection = vec![id];
+                app.seek(app.project.clip(id).unwrap().start + t);
+            }
             Some((id, _, _)) if shift => match app.selection.iter().position(|s| *s == id) {
                 Some(i) => _ = app.selection.remove(i),
                 None => app.selection.push(id),
@@ -323,6 +348,15 @@ fn drop_media(app: &mut App, r: &egui::Response, rows: &[(usize, f32, f32)]) {
         // Looks go on the clip they land on; everything else goes where it lands.
         let look = matches!(*pick, Pick::Effect(_) | Pick::Filter(_) | Pick::Transition(_));
         let onto = hit(app, rows, pos).map(|h| h.0).filter(|_| look);
+        // A transition belongs to the nearest cut of the clip it lands on.
+        let near = |id: u64| {
+            let (ti, ci) = app.project.find(id)?;
+            let clips = &app.project.tracks[ti].clips;
+            let next = clips.get(ci + 1).filter(|n| (n.start - clips[ci].end()).abs() < 1e-3);
+            let t = to_t(app, pos.x);
+            Some(next.filter(|n| n.start - t < t - clips[ci].start).map_or(id, |n| n.id))
+        };
+        let onto = if matches!(*pick, Pick::Transition(_)) { onto.and_then(near) } else { onto };
         app.selection = onto.into_iter().collect();
         let t = to_t(app, pos.x).max(0.0);
         let t = snap(app, t, &[]).unwrap_or(t);
@@ -349,6 +383,16 @@ fn draw(app: &App, ui: &egui::Ui, all: Rect, lanes: Rect, rows: &[(usize, f32, f
             if rect.right() > lanes.left() && rect.left() < lanes.right() {
                 clip(app, ui, lanes, rect, tr, c);
             }
+        }
+    }
+    for (id, at) in cuts(app, rows) {
+        let set = app.project.clip(id).is_some_and(|c| c.transition.is_some());
+        let r = Rect::from_center_size(at, vec2(16.0, 16.0));
+        lp.rect(r, 4.0, if set { ACCENT } else { Color32::from_gray(225) }, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Outside);
+        // Two triangles meeting in the middle.
+        for side in [-1.0, 1.0] {
+            let pts = vec![at + vec2(side * 5.0, -4.0), at, at + vec2(side * 5.0, 4.0)];
+            lp.add(egui::Shape::convex_polygon(pts, Color32::from_gray(30), Stroke::NONE));
         }
     }
     if let Some(d) = &app.view.drag {

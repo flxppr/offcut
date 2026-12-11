@@ -205,7 +205,7 @@ fn effect_tiles() -> Vec<Tile> {
 fn transition_tiles() -> Vec<Tile> {
     let one = |(i, kind): (usize, Option<TransitionKind>)| {
         let mut b = scene(1, 0.5, 1.6);
-        b.transition = kind.map(|kind| Transition { kind, dur: 1.0 });
+        b.transition = kind.map(|kind| Transition::new(kind, 1.0));
         tile(i, kind.map_or("None", |k| k.label()), 0.92, false, vec![scene(0, 0.0, 0.5), b])
     };
     std::iter::once(None).chain(TransitionKind::ALL.iter().map(|k| Some(*k))).enumerate().map(one).collect()

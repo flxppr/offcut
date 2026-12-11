@@ -242,7 +242,7 @@ mod tests {
         p.tracks[0].insert(Clip::new(10, Source::Media(1), 0.0, 2.0));
         let mut b = Clip::new(11, Source::Media(2), 2.0, 2.0);
         b.speed.base = 2.0;
-        b.transition = Some(Transition { kind: TransitionKind::Crossfade, dur: 1.0 });
+        b.transition = Some(Transition::new(TransitionKind::Crossfade, 1.0));
         b.fade_out = 1.0;
         p.tracks[0].insert(b);
         // A quarter-size green picture that slides from the left to the right.
@@ -401,7 +401,7 @@ mod tests {
         p.tracks[0].insert(Clip::new(2, Source::Sample(1), 4.0, 4.0));
         let (a, b) = (ninths(&mut comp, &p, 3.9), ninths(&mut comp, &p, 7.0));
         for kind in TransitionKind::ALL {
-            p.clip_mut(2).unwrap().transition = Some(Transition { kind: *kind, dur: 1.0 });
+            p.clip_mut(2).unwrap().transition = Some(Transition::new(*kind, 1.0));
             let start = differ(a, ninths(&mut comp, &p, 4.001));
             let end = differ(b, ninths(&mut comp, &p, 5.0));
             let mid = ninths(&mut comp, &p, 4.45);
@@ -468,6 +468,27 @@ mod tests {
             let m = probe(&s.path, 9).unwrap();
             assert!((m.duration - 5.0).abs() < 0.2, "{name} lasts {}", m.duration);
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_transition_shows_between_two_halves_of_one_video() {
+        let dir = scratch("split");
+        // Gets brighter all the time, so every moment can be told apart.
+        let v = "color=black:s=320x180:r=30:d=6,geq=lum='40+T*28':cb=128:cr=128";
+        let file = make(&dir, "ramp.mp4", &["-f", "lavfi", "-i", v, "-pix_fmt", "yuv420p"]);
+        let mut p = Project { width: 320, height: 180, ..Default::default() };
+        p.media = vec![probe(&file, 1).unwrap()];
+        p.tracks[0].insert(Clip::new(2, Source::Media(1), 0.0, 5.0));
+        p.next_id = 10;
+        let right = p.split(2, 3.0).unwrap();
+        p.set_transition(right, Some(Transition::new(TransitionKind::Wipe, 1.0)));
+        assert_eq!(p.duration(), 4.0);
+        let out = dir.join("out.mp4");
+        export(&p, &out);
+        // Halfway, the left of the picture is already a second further into the video than the right.
+        let (l, r) = (pixel(&out, 2.5, 30, 90)[0] as i32, pixel(&out, 2.5, 290, 90)[0] as i32);
+        assert!((20..50).contains(&(l - r)), "left {l}, right {r}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

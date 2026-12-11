@@ -435,8 +435,14 @@ impl App {
                     self.say("There is no cut to put it on yet. Put two clips next to each other.");
                 }
                 for id in &on {
-                    let c = self.project.clip_mut(*id).unwrap();
-                    c.transition = kind.map(|kind| Transition { kind, dur: c.transition.map_or(0.6, |t| t.dur).min(c.dur) });
+                    let dur = self.project.clip(*id).and_then(|c| c.transition).map_or(0.6, |t| t.dur);
+                    self.project.set_transition(*id, kind.map(|kind| Transition::new(kind, dur)));
+                }
+                // Show what it looks like.
+                if let ([id], false) = (&on[..], self.playing)
+                    && let Some(c) = self.project.clip(*id)
+                {
+                    self.seek(c.start + c.transition.map_or(0.0, |t| t.dur / 2.0));
                 }
                 self.selection = on;
                 self.side = inspector::Side::Motion;
@@ -461,8 +467,7 @@ impl App {
     }
     pub fn transition_everywhere(&mut self, t: Transition) {
         for (id, _) in self.cuts() {
-            let c = self.project.clip_mut(id).unwrap();
-            c.transition = Some(Transition { dur: t.dur.min(c.dur), ..t });
+            self.project.set_transition(id, Some(t));
         }
     }
     /// Plays a sound effect without adding it.
