@@ -147,6 +147,7 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
                     pct(ui, "X", &mut c.x, -300.0..=300.0, 0.0);
                     pct(ui, "Y", &mut c.y, -300.0..=300.0, 0.0);
                     pct(ui, "Size", &mut c.scale, 1.0..=2000.0, 1.0);
+                    pct(ui, "Width", &mut c.wide, 1.0..=2000.0, 1.0);
                     animated(ui, "Turn", &mut c.rotation, t, frame, 1.0, "°", -3600.0..=3600.0, 0.0);
                 }
                 pct(ui, "Opacity", &mut c.opacity, 0.0..=100.0, 1.0);

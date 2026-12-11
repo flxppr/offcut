@@ -1398,7 +1398,7 @@ impl App {
                 let pic = self.comp.picture_size(l.clip.id, ch);
                 let (w, h) = layer_size(l, self.project.media_of(l.clip), pic, cw, ch);
                 let c = canvas.center() + vec2((l.x * cw) as f32, (l.y * ch) as f32);
-                (l.clip.id, c, vec2(w as f32, h as f32), l.rotation.to_radians() as f32)
+                (l.clip.id, c, vec2((w * l.stretch) as f32, h as f32), l.rotation.to_radians() as f32)
             })
             .collect();
         let inside = |b: &&(u64, egui::Pos2, egui::Vec2, f32), pos: egui::Pos2| {

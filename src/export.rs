@@ -433,6 +433,21 @@ mod tests {
     }
 
     #[test]
+    fn clips_can_be_wider_than_they_are() {
+        let mut comp = Compositor::headless().unwrap();
+        let mut p = Project { width: 192, height: 108, ..Default::default() };
+        p.tracks[0].insert(Clip::new(1, Source::Fill(Fill { top: [255; 4], bottom: [255; 4], aspect: None }), 0.0, 4.0));
+        let c = p.clip_mut(1).unwrap();
+        c.scale.base = 1.0 / 3.0;
+        c.wide.put_key(0.0, 1.0, 1e-3);
+        c.wide.put_key(2.0, 3.0, 1e-3);
+        let lit = |n: [f64; 9]| n.map(|v| v > 200.0);
+        let (x, o) = (true, false);
+        assert_eq!(lit(ninths(&mut comp, &p, 0.0)), [o, o, o, o, x, o, o, o, o]);
+        assert_eq!(lit(ninths(&mut comp, &p, 3.0)), [o, o, o, x, x, x, o, o, o]);
+    }
+
+    #[test]
     fn animations_end_at_rest() {
         let mut comp = Compositor::headless().unwrap();
         let mut p = still_life();

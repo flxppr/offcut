@@ -581,6 +581,10 @@ impl Transition {
     }
 }
 
+fn plain() -> Anim {
+    Anim::new(1.0)
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Clip {
     pub id: u64,
@@ -598,6 +602,9 @@ pub struct Clip {
     pub y: Anim,
     /// 1 fits the picture inside the canvas.
     pub scale: Anim,
+    /// How many times wider than it should be.
+    #[serde(default = "plain")]
+    pub wide: Anim,
     pub rotation: Anim,
     pub opacity: Anim,
     pub volume: Anim,
@@ -639,6 +646,7 @@ impl Clip {
             x: Anim::new(0.0),
             y: Anim::new(0.0),
             scale: Anim::new(1.0),
+            wide: plain(),
             rotation: Anim::new(0.0),
             opacity: Anim::new(1.0),
             volume: Anim::new(1.0),
@@ -660,8 +668,8 @@ impl Clip {
     pub fn end(&self) -> f64 {
         self.start + self.dur
     }
-    pub fn anims_mut(&mut self) -> [&mut Anim; 7] {
-        [&mut self.speed, &mut self.x, &mut self.y, &mut self.scale, &mut self.rotation, &mut self.opacity, &mut self.volume]
+    pub fn anims_mut(&mut self) -> [&mut Anim; 8] {
+        [&mut self.speed, &mut self.x, &mut self.y, &mut self.scale, &mut self.rotation, &mut self.opacity, &mut self.volume, &mut self.wide]
     }
     /// The transition it starts with, which is over when the clip is.
     pub fn crossing(&self) -> Option<Transition> {
@@ -704,7 +712,7 @@ impl Clip {
     }
     /// The moments that have keyframes, in order.
     pub fn key_times(&self) -> Vec<f64> {
-        let all = [&self.speed, &self.x, &self.y, &self.scale, &self.rotation, &self.opacity, &self.volume];
+        let all = [&self.speed, &self.x, &self.y, &self.scale, &self.rotation, &self.opacity, &self.volume, &self.wide];
         let looks = self.look_keys.iter().map(|k| k.t);
         let mut t: Vec<f64> = all.into_iter().flat_map(|a| &a.keys).map(|k| k.t).chain(looks).filter(|t| *t >= -1e-6 && *t <= self.dur + 1e-6).collect();
         t.sort_by(f64::total_cmp);
@@ -723,7 +731,7 @@ impl Clip {
         match what {
             Keyed::Look => self.put_look_key(t, self.look_at(t), tol),
             Keyed::Sound => self.volume.put_key(t, self.volume.at(t), tol),
-            Keyed::Place => [&mut self.x, &mut self.y, &mut self.scale, &mut self.rotation, &mut self.opacity].into_iter().for_each(|a| a.put_key(t, a.at(t), tol)),
+            Keyed::Place => [&mut self.x, &mut self.y, &mut self.scale, &mut self.wide, &mut self.rotation, &mut self.opacity].into_iter().for_each(|a| a.put_key(t, a.at(t), tol)),
         }
     }
     pub fn remove_keys(&mut self, t: f64, tol: f64) {
@@ -739,7 +747,7 @@ impl Clip {
     }
     /// How the clip moves on from the keyframe at `t`, if there is one.
     pub fn ease_at(&self, t: f64, tol: f64) -> Option<Ease> {
-        let all = [&self.x, &self.y, &self.scale, &self.rotation, &self.opacity, &self.volume, &self.speed];
+        let all = [&self.x, &self.y, &self.scale, &self.rotation, &self.opacity, &self.volume, &self.speed, &self.wide];
         let looks = self.look_keys.iter().map(|k| (k.t, k.ease));
         all.into_iter().flat_map(|a| &a.keys).map(|k| (k.t, k.ease)).chain(looks).find(|k| (k.0 - t).abs() < tol).map(|k| k.1)
     }
@@ -1182,7 +1190,7 @@ fn layer(clip: &Clip, t: f64, held: bool) -> Layer<'_> {
         x: clip.x.at(local),
         y: clip.y.at(local),
         scale: clip.scale.at(local).max(0.001),
-        stretch: 1.0,
+        stretch: clip.wide.at(local).max(0.001),
         rotation: clip.rotation.at(local),
         opacity: clip.opacity.at(local) * if held { 1.0 } else { clip.fade(local) },
         reveal: (1.0, Reveal::Right),
@@ -1715,7 +1723,7 @@ mod tests {
         let mut t = 0.0;
         while t < p.duration() {
             for l in p.layers(t) {
-                if ![l.x, l.y, l.scale, l.rotation, l.opacity, l.local].iter().all(|v| v.is_finite()) {
+                if ![l.x, l.y, l.scale, l.stretch, l.rotation, l.opacity, l.local].iter().all(|v| v.is_finite()) {
                     return Err(format!("clip {} is nowhere at {t}", l.clip.id));
                 }
             }

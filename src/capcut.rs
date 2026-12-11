@@ -292,11 +292,11 @@ impl<'a> Builder<'a> {
             let (a, by) = match kind {
                 "KFTypePositionX" => (&mut c.x, 0.5),
                 "KFTypePositionY" => (&mut c.y, -0.5),
-                "KFTypeScaleX" | "UNIFORM_SCALE" | "KFTypeUniformScale" => (&mut c.scale, 1.0),
+                "KFTypeScaleX" => (&mut c.wide, 1.0),
+                "KFTypeScaleY" | "UNIFORM_SCALE" | "KFTypeUniformScale" => (&mut c.scale, 1.0),
                 "KFTypeRotation" => (&mut c.rotation, 1.0),
                 "KFTypeAlpha" => (&mut c.opacity, 1.0),
                 "KFTypeVolume" => (&mut c.volume, 1.0),
-                "KFTypeScaleY" => continue,
                 _ => {
                     self.lost.insert(format!("Keyframes: {}", kind.trim_start_matches("KFType")));
                     continue;
@@ -321,6 +321,15 @@ impl<'a> Builder<'a> {
             a.keys.sort_by(|a, b| a.t.total_cmp(&b.t));
             a.keys.dedup_by(|b, a| b.t - a.t < 1e-6);
         }
+        // CapCut has a width and a height, here it is a size and how much wider than that.
+        if c.scale.keys.is_empty() {
+            c.scale.keys = std::mem::take(&mut c.wide.keys);
+        }
+        c.wide.keys.iter_mut().for_each(|k| k.v /= c.scale.at(k.t).max(0.01));
+        if c.wide.keys.iter().all(|k| (k.v - c.wide.keys[0].v).abs() < 1e-3) {
+            c.wide.base = c.wide.keys.first().map_or(c.wide.base, |k| k.v);
+            c.wide.keys.clear();
+        }
     }
 
     /// CapCut fits what the crop leaves into the canvas. Here the whole picture is fitted, and the crop hides some.
@@ -339,10 +348,10 @@ impl<'a> Builder<'a> {
         // Where the middle of what is left lies from the middle of the picture.
         let (flip_x, flip_y) = (if c.look.flip_h { -1.0 } else { 1.0 }, if c.look.flip_v { -1.0 } else { 1.0 });
         let (dx, dy) = ((l - r) / 2.0 * mw * left * flip_x, (t - b) / 2.0 * mh * left * flip_y);
-        let (scale, turn) = (c.scale.clone(), c.rotation.clone());
+        let (scale, wide, turn) = (c.scale.clone(), c.wide.clone(), c.rotation.clone());
         let off = |t: f64| {
             let (sin, cos) = turn.at(t).to_radians().sin_cos();
-            let s = scale.at(t);
+            let (s, dx) = (scale.at(t), dx * wide.at(t));
             ((dx * cos - dy * sin) * s / cw, (dx * sin + dy * cos) * s / ch)
         };
         (c.x.base, c.y.base) = (c.x.base - off(0.0).0, c.y.base - off(0.0).1);
@@ -467,7 +476,9 @@ fn place(c: &mut Clip, s: &Value) {
     let at = &s["clip"];
     c.x.base = num(&at["transform"]["x"]) / 2.0;
     c.y.base = -num(&at["transform"]["y"]) / 2.0;
-    c.scale.base = or(&at["scale"]["x"], 1.0).max(0.01);
+    let wide = or(&at["scale"]["x"], 1.0).max(0.01);
+    c.scale.base = or(&at["scale"]["y"], wide).max(0.01);
+    c.wide.base = wide / c.scale.base;
     c.rotation.base = num(&at["rotation"]);
     c.opacity.base = or(&at["alpha"], 1.0);
     c.look.flip_h = at["flip"]["horizontal"] == true;
@@ -581,7 +592,10 @@ mod tests {
                     {"material_id": "v", "target_timerange": {"start": 2_000_000, "duration": 1_000_000}, "source_timerange": {"start": 5_000_000, "duration": 1_000_000}, "speed": 1.0, "volume": 1.0,
                         "clip": {"scale": {"x": 1.0}}, "extra_material_refs": ["w"]},
                 ]},
-                {"type": "text", "segments": [{"material_id": "t", "target_timerange": {"start": 500_000, "duration": 1_000_000}, "clip": {"scale": {"x": 2.0}, "transform": {"x": 0.5, "y": 0.0}}}]},
+                {"type": "text", "segments": [{"material_id": "t", "target_timerange": {"start": 500_000, "duration": 1_000_000}, "clip": {"scale": {"x": 2.0, "y": 4.0}, "transform": {"x": 0.5, "y": 0.0}},
+                    "common_keyframes": [
+                        {"property_type": "KFTypeScaleX", "keyframe_list": [{"time_offset": 0, "values": [1.0], "curveType": "Line"}, {"time_offset": 500_000, "values": [6.0], "curveType": "Line"}]},
+                        {"property_type": "KFTypeScaleY", "keyframe_list": [{"time_offset": 0, "values": [1.0], "curveType": "Line"}, {"time_offset": 500_000, "values": [2.0], "curveType": "Line"}]}]}]},
             ],
         });
         let dir = std::env::temp_dir().join(format!("offcut-capcut-{}", std::process::id()));
@@ -601,7 +615,9 @@ mod tests {
         assert_eq!(b.transition, Some(Transition::new(TransitionKind::Crossfade, 0.5)));
         let words = &p.tracks[1].clips[0];
         assert!(matches!(&words.source, Source::Text(t) if t.content == "Hi" && t.color == [255, 0, 0, 255]));
-        assert_eq!((words.start, words.x.base, words.scale.base), (0.5, 0.25, 2.0));
+        assert_eq!((words.start, words.x.base, words.scale.base, words.wide.base), (0.5, 0.25, 4.0, 0.5));
+        // Grows to twice as high and six times as wide.
+        assert_eq!((words.scale.at(0.5), words.wide.at(0.0), words.wide.at(0.5)), (2.0, 1.0, 3.0));
         assert_eq!(lost, ["Effect: Something odd"]);
     }
 }
