@@ -22,9 +22,9 @@ use std::time::{Duration, Instant};
 
 pub const ACCENT: Color32 = Color32::from_rgb(0, 193, 205);
 /// Behind the panels, the panels, and what is raised on them.
-pub const BACK: Color32 = Color32::from_rgb(13, 13, 15);
-pub const PANEL: Color32 = Color32::from_rgb(27, 27, 30);
-pub const RAISED: Color32 = Color32::from_rgb(44, 44, 49);
+pub const BACK: Color32 = Color32::from_rgb(28, 28, 28);
+pub const PANEL: Color32 = Color32::from_rgb(38, 38, 38);
+pub const RAISED: Color32 = Color32::from_rgb(50, 50, 50);
 pub const DIM: Color32 = Color32::from_rgb(150, 150, 156);
 pub const THUMB: (u32, u32) = (160, 90);
 pub const WHOLE: Rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
@@ -73,6 +73,8 @@ enum Job {
 }
 
 struct ExportForm {
+    name: String,
+    dir: PathBuf,
     /// mp4, mov, gif or mp3.
     kind: &'static str,
     fps: u32,
@@ -823,7 +825,10 @@ impl App {
     fn start_form(&mut self) {
         if self.project.duration() > 0.0 {
             let size = self.project.height.min(self.project.width);
-            self.export = Some(ExportForm { kind: "mp4", fps: self.project.fps, size, encoder: self.encoders[0].0.into(), quality: 18, running: None });
+            let dir = self.path.as_ref().and_then(|p| p.parent()).map(std::path::Path::to_path_buf)
+                .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Videos")))
+                .unwrap_or_default();
+            self.export = Some(ExportForm { name: self.name(), dir, kind: "mp4", fps: self.project.fps, size, encoder: self.encoders[0].0.into(), quality: 18, running: None });
         }
     }
     fn name(&self) -> String {
@@ -2021,9 +2026,10 @@ impl App {
         }
         let Some(mut form) = self.export.take() else { return };
         let mut keep = true;
+        let running = form.running.is_some();
         let shown = egui::Modal::new(egui::Id::unique("export")).show(ctx, |ui| {
-            ui.set_width(340.0);
-            ui.heading("Export");
+            ui.set_width(if running { 340.0 } else { 700.0 });
+            ui.heading(format!("Export-{}", form.name));
             ui.add_space(8.0);
             match &form.running {
                 Some((progress, since)) => export_progress(ui, progress, *since),
@@ -2039,81 +2045,154 @@ impl App {
     /// False when it was cancelled.
     fn export_form(&mut self, ui: &mut egui::Ui, form: &mut ExportForm) -> bool {
         const QUALITY: [(u32, &str); 4] = [(14, "Highest"), (18, "Higher"), (23, "Recommended"), (28, "Lower")];
+        const KINDS: [(&str, &str); 4] = [("mp4", "Video (MP4)"), ("mov", "Video (MOV)"), ("gif", "Moving picture (GIF)"), ("mp3", "Sound only (MP3)")];
         let (pw, ph) = (self.project.width as f64, self.project.height as f64);
         let size = |short: u32| {
             let k = short as f64 / pw.min(ph);
             ((pw * k).round() as u32 & !1, (ph * k).round() as u32 & !1)
         };
         let label = |short: u32| format!("{} × {}", size(short).0, size(short).1);
-        const KINDS: [(&str, &str); 4] = [("mp4", "Video (MP4)"), ("mov", "Video (MOV)"), ("gif", "Moving picture (GIF)"), ("mp3", "Sound only (MP3)")];
         let before = form.kind;
-        egui::Grid::new("export form").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-            ui.label("Format");
-            let name = KINDS.iter().find(|k| k.0 == form.kind).map_or("", |k| k.1);
-            egui::ComboBox::from_id_salt("kind").width(200.0).selected_text(name).show_ui(ui, |ui| {
-                for (kind, name) in KINDS {
-                    ui.selectable_value(&mut form.kind, kind, name);
-                }
-            });
-            ui.end_row();
-            if form.kind == "mp3" {
-                return;
+        let mut go = false;
+        ui.horizontal_top(|ui| {
+            // Left: the mini player, with its cover button, that plays as the project does.
+            let (rect, hit) = ui.allocate_exact_size(vec2(320.0, 180.0), Sense::click());
+            let p = ui.painter_at(rect);
+            p.rect_filled(rect, 6.0, Color32::from_rgb(20, 20, 23));
+            let fit = (rect.width() / pw as f32).min(rect.height() / ph as f32);
+            let canvas = Rect::from_center_size(rect.center(), vec2(pw as f32 * fit, ph as f32 * fit));
+            match &self.preview {
+                Some((id, _)) => { p.image(*id, canvas, WHOLE, Color32::WHITE); }
+                None => { p.text(rect.center(), Align2::CENTER_CENTER, "Media Not Found", FontId::proportional(13.0), DIM); }
             }
-            ui.label("Resolution");
-            egui::ComboBox::from_id_salt("size").width(200.0).selected_text(label(form.size)).show_ui(ui, |ui| {
-                for s in [240, 360, 480, 720, 1080, 1440, 2160] {
-                    ui.selectable_value(&mut form.size, s, label(s));
+            let c = rect.center();
+            let col = if hit.hovered() { ACCENT } else { Color32::from_white_alpha(235) };
+            if self.playing {
+                for x in [-5.0, 5.0] {
+                    p.rect_filled(Rect::from_center_size(c + vec2(x, 0.0), vec2(5.0, 18.0)), 1.0, col);
                 }
-            });
-            ui.end_row();
-            if form.kind == "gif" {
-                return;
+            } else {
+                p.add(egui::Shape::convex_polygon(vec![c + vec2(-7.0, -11.0), c + vec2(11.0, 0.0), c + vec2(-7.0, 11.0)], col, Stroke::NONE));
             }
-            ui.label("Frame rate");
-            egui::ComboBox::from_id_salt("rate").width(200.0).selected_text(format!("{}fps", form.fps)).show_ui(ui, |ui| {
-                let mut all = vec![24, 25, 30, 50, 60, self.project.fps];
-                all.sort();
-                all.dedup();
-                for fps in all {
-                    ui.selectable_value(&mut form.fps, fps, format!("{fps}fps"));
+            let chip = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(104.0, 26.0));
+            let cover = ui.interact(chip, ui.scope_id().with("cover"), Sense::click());
+            p.rect_filled(chip, 5.0, Color32::from_black_alpha(if cover.hovered() { 200 } else { 140 }));
+            p.text(chip.center(), Align2::CENTER_CENTER, "Edit cover", FontId::proportional(13.0), Color32::from_gray(230));
+            if cover.clicked() {
+                let path = form.dir.join(format!("{}.png", form.name));
+                let (proj, t) = (self.project.clone(), self.playhead);
+                let (device, queue) = (self.gpu.device.clone(), self.gpu.queue.clone());
+                match export::still(&proj, t, &path, &mut Compositor::new(device, queue)) {
+                    Ok(()) => self.say(format!("Cover saved to {}", path.display())),
+                    Err(e) => self.say(e),
                 }
+            }
+            if hit.clicked() && !cover.hovered() {
+                self.toggle_play();
+            }
+
+            ui.add_space(16.0);
+            // Right: timeline name, destination, then the video settings.
+            ui.vertical(|ui| {
+                ui.set_width(330.0);
+                egui::Grid::new("export head").num_columns(2).spacing([12.0, 9.0]).show(ui, |ui| {
+                    ui.label("Export timeline");
+                    ui.colored_label(ACCENT, "Timeline 01");
+                    ui.end_row();
+                    ui.label("Name");
+                    ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(230.0));
+                    ui.end_row();
+                    ui.label("Export to");
+                    ui.horizontal(|ui| {
+                        let shown = form.dir.join(format!("{}.{}", form.name, form.kind));
+                        ui.add(egui::Label::new(shown.to_string_lossy().into_owned()).truncate());
+                        if ui.button("Browse").on_hover_text("Choose folder").clicked()
+                            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                        {
+                            form.dir = dir;
+                        }
+                    });
+                    ui.end_row();
+                });
+                ui.add_space(6.0);
+                let video = form.kind == "mp4" || form.kind == "mov";
+                egui::Grid::new("export form").num_columns(2).spacing([12.0, 9.0]).show(ui, |ui| {
+                    if video || form.kind == "gif" {
+                        ui.label("Resolution");
+                        egui::ComboBox::from_id_salt("size").width(200.0).selected_text(label(form.size)).show_ui(ui, |ui| {
+                            for s in [240, 360, 480, 720, 1080, 1440, 2160] {
+                                ui.selectable_value(&mut form.size, s, label(s));
+                            }
+                        });
+                        ui.end_row();
+                    }
+                    if video {
+                        ui.label("Bit rate");
+                        let name = QUALITY.iter().find(|q| q.0 == form.quality).map_or("", |q| q.1);
+                        egui::ComboBox::from_id_salt("quality").width(200.0).selected_text(name).show_ui(ui, |ui| {
+                            for (q, name) in QUALITY {
+                                ui.selectable_value(&mut form.quality, q, name);
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Codec");
+                        let name = self.encoders.iter().find(|e| e.0 == form.encoder).map_or("", |e| e.1);
+                        egui::ComboBox::from_id_salt("encoder").width(200.0).selected_text(name).show_ui(ui, |ui| {
+                            for (id, name) in &self.encoders {
+                                ui.selectable_value(&mut form.encoder, id.to_string(), *name);
+                            }
+                        });
+                        ui.end_row();
+                    }
+                    ui.label("Format");
+                    let name = KINDS.iter().find(|k| k.0 == form.kind).map_or("", |k| k.1);
+                    egui::ComboBox::from_id_salt("kind").width(200.0).selected_text(name).show_ui(ui, |ui| {
+                        for (kind, name) in KINDS {
+                            ui.selectable_value(&mut form.kind, kind, name);
+                        }
+                    });
+                    ui.end_row();
+                    if video {
+                        ui.label("Frame rate");
+                        egui::ComboBox::from_id_salt("rate").width(200.0).selected_text(format!("{}fps", form.fps)).show_ui(ui, |ui| {
+                            let mut all = vec![24, 25, 30, 50, 60, self.project.fps];
+                            all.sort();
+                            all.dedup();
+                            for fps in all {
+                                ui.selectable_value(&mut form.fps, fps, format!("{fps}fps"));
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
             });
-            ui.end_row();
-            ui.label("Codec");
-            let name = self.encoders.iter().find(|e| e.0 == form.encoder).map_or("", |e| e.1);
-            egui::ComboBox::from_id_salt("encoder").width(200.0).selected_text(name).show_ui(ui, |ui| {
-                for (id, name) in &self.encoders {
-                    ui.selectable_value(&mut form.encoder, id.to_string(), *name);
-                }
-            });
-            ui.end_row();
-            ui.label("Bit rate");
-            let name = QUALITY.iter().find(|q| q.0 == form.quality).map_or("", |q| q.1);
-            egui::ComboBox::from_id_salt("quality").width(200.0).selected_text(name).show_ui(ui, |ui| {
-                for (q, name) in QUALITY {
-                    ui.selectable_value(&mut form.quality, q, name);
-                }
-            });
-            ui.end_row();
         });
         if form.kind != before {
             form.size = if form.kind == "gif" { 360 } else { self.project.height.min(self.project.width) };
         }
         ui.add_space(8.0);
+        ui.separator();
         let mut keep = true;
         ui.horizontal(|ui| {
-            if ui.button("Export…").clicked() {
-                let name = self.path.as_ref().and_then(|p| p.file_stem()).map_or("video".into(), |n| n.to_string_lossy().into_owned());
-                let pick = rfd::FileDialog::new().add_filter(form.kind.to_uppercase(), &[form.kind]).set_file_name(format!("{name}.{}", form.kind)).save_file();
-                if let Some(path) = pick {
-                    self.pause();
-                    let (width, height) = size(form.size);
-                    let s = Settings { path: path.with_extension(form.kind), width, height, encoder: form.encoder.clone(), quality: form.quality };
-                    form.running = Some((self.start_export(s, form.fps, ui.ctx()), Instant::now()));
-                }
-            }
-            keep = !ui.button("Cancel").clicked();
+            let dur = self.project.duration();
+            // Rough: an approximate bitrate per quality, scaled by the short side.
+            let mbps = (form.size as f64 / 1080.0) * match form.quality { 14 => 16.0, 18 => 10.0, 23 => 6.0, _ => 3.5 };
+            let mb = if form.kind == "mp3" { dur * 0.032 } else { dur * mbps / 8.0 };
+            ui.weak(format!("Duration: {dur:.0}s | Size: about {mb:.0} MB"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let export = egui::Button::new(egui::RichText::new("Export").color(Color32::BLACK)).fill(ACCENT);
+                go = ui.add(export).clicked();
+                keep = !ui.button("Cancel").clicked();
+            });
         });
+        if go {
+            self.pause();
+            let (width, height) = size(form.size);
+            let name = if form.name.trim().is_empty() { "video".into() } else { form.name.clone() };
+            let path = form.dir.join(format!("{name}.{}", form.kind));
+            let s = Settings { path, width, height, encoder: form.encoder.clone(), quality: form.quality };
+            form.running = Some((self.start_export(s, form.fps, ui.ctx()), Instant::now()));
+        }
         keep
     }
 
@@ -2325,8 +2404,8 @@ fn style(ctx: &egui::Context) {
         let v = &mut s.visuals;
         *v = egui::Visuals::dark();
         v.panel_fill = PANEL;
-        v.window_fill = Color32::from_rgb(36, 36, 40);
-        v.extreme_bg_color = Color32::from_rgb(40, 40, 45);
+        v.window_fill = PANEL;
+        v.extreme_bg_color = Color32::from_rgb(28, 28, 28);
         v.selection.bg_fill = Color32::from_rgb(0, 122, 130);
         v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
         v.slider_trailing_fill = true;
@@ -2335,7 +2414,7 @@ fn style(ctx: &egui::Context) {
             (w.weak_bg_fill, w.bg_fill) = (Color32::from_gray(gray), Color32::from_gray(gray + 8));
             (w.bg_stroke, w.expansion) = (Stroke::NONE, 0.0);
         }
-        v.override_text_color = Some(Color32::from_gray(222));
+        v.override_text_color = Some(Color32::from_rgb(202, 202, 202));
         s.spacing.item_spacing = vec2(6.0, 5.0);
         s.spacing.button_padding = vec2(8.0, 4.0);
     });
