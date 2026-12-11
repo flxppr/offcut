@@ -357,6 +357,9 @@ named! {
         Comic = "Comic dots", Screen = "Old screen", Film = "Old film", Leak = "Light leak", Flash = "Flash",
         Rainbow = "Color cycle", Night = "Night vision", Heat = "Heat camera", Snow = "Snow", Rain = "Rain",
         Sparkle = "Sparkle", Bars = "Cinema bars", Spotlight = "Spotlight",
+        Tilt = "Tilt shift", Edge = "Edge blur", Focus = "Focus pull", Rock = "Rocking", Triple = "Three up", Strobe = "Strobe",
+        Duotone = "Two colors", Dream = "Dreamy", Fog = "Fog", Embers = "Embers", Bokeh = "Bokeh", Confetti = "Confetti",
+        Hearts = "Hearts", Camcorder = "Camcorder",
     }
 }
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]

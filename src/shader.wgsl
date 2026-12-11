@@ -264,6 +264,11 @@ fn bent(start: vec2f) -> vec2f {
             case 13u: { uv.y = fract(uv.y + t * a); }
             case 14u: { split += a * 0.03 * (0.6 + 0.4 * sin(t * 5.0)); }
             case 15u: { rush += a * (0.6 + 0.4 * sin(t * 3.0)); }
+            case 34u: { soft += a * 1.4 * smoothstep(0.1, 0.5, abs(uv.y - 0.5)); }
+            case 35u: { soft += a * 1.4 * smoothstep(0.15, 0.75, r); }
+            case 36u: { soft += a * 1.4 * (0.5 + 0.5 * cos(t * 2.0)); }
+            case 37u: { uv = turned(d / (1.0 + a * 0.3), a * 0.14 * sin(t * 3.0)) / wide + 0.5; }
+            case 38u: { uv.y = fract(uv.y * 3.0) / 3.0 + 0.333; }
             default: {}
         }
     }
@@ -300,6 +305,17 @@ fn flakes(uv: vec2f, t: f32, fall: f32, sway: f32, size: f32) -> f32 {
         sum += smoothstep(size, size * 0.3, length(fract(p) - 0.2 - spot * 0.6));
     }
     return sum;
+}
+
+// Little things that rise. Gives which one is at `uv`, and where in it that is, from -1 to 1.
+struct Bit { seed: f32, at: vec2f };
+fn rising(uv: vec2f, t: f32, across: f32, k: f32) -> Bit {
+    var p = uv * vec2f(L.shape.z, 1.0) * across;
+    p.y += t * (0.8 + 0.5 * k) + chance(floor(p.x), 70.0 + k) * 9.0;
+    let cell = floor(p) + vec2f(k * 37.0, 0.0);
+    let seed = chance(cell.x, cell.y);
+    let spot = vec2f(0.3 + 0.4 * chance(cell.x, cell.y + 40.0) + 0.08 * sin(t * 3.0 + seed * 20.0), 0.3 + 0.4 * chance(cell.x + 55.0, cell.y));
+    return Bit(seed, (fract(p) - spot) / (0.1 + 0.16 * chance(cell.x, cell.y + 80.0)));
 }
 
 fn hue_turned(c: vec3f, a: f32) -> vec3f {
@@ -382,6 +398,56 @@ fn touched(start: vec3f, uv: vec2f, at: vec2f) -> vec3f {
             case 33u: {
                 let middle = vec2f(0.5 + 0.25 * sin(t), 0.5 + 0.12 * cos(t * 1.3));
                 c *= mix(1.0, smoothstep(0.5, 0.2, length((uv - middle) * wide)), a);
+            }
+            case 39u: { c *= 1.0 - a * step(fract(t * 4.0), 0.5); }
+            case 40u: { c = mix(c, mix(vec3f(0.12, 0.04, 0.42), vec3f(1.0, 0.76, 0.35), clamp(luma(c), 0.0, 1.0)), a); }
+            case 41u: {
+                let haze = clamp(bloom(at) * 2.0, vec3f(0.0), vec3f(1.0));
+                c = mix(c, 1.0 - (1.0 - c) * (1.0 - haze), a) + vec3f(0.07, 0.02, 0.06) * a;
+            }
+            case 42u: {
+                let p = uv * wide;
+                let mist = cloud(p * 3.0 + vec2f(t * 0.25, 0.0)) * 0.6 + cloud(p * 7.0 - vec2f(t * 0.4, t * 0.1)) * 0.4;
+                c = mix(c, vec3f(0.85, 0.88, 0.92), clamp(mist * 1.3 - 0.2 + uv.y * 0.2, 0.0, 1.0) * a * 0.85);
+            }
+            case 43u: {
+                for (var k = 0; k < 3; k++) {
+                    let b = rising(uv, t * 1.6, 9.0 + f32(k) * 6.0, f32(k));
+                    let glint = 0.6 + 0.4 * sin(t * 9.0 + b.seed * 60.0);
+                    c += vec3f(1.0, 0.5, 0.12) * smoothstep(0.6, 0.0, length(b.at)) * step(0.45, b.seed) * glint * a * 1.6;
+                }
+            }
+            case 44u: {
+                for (var k = 0; k < 2; k++) {
+                    let b = rising(uv, t * 0.35, 3.0 + f32(k) * 2.5, f32(k) + 5.0);
+                    let disc = smoothstep(1.05, 0.9, length(b.at)) * (0.5 + 0.5 * length(b.at));
+                    c += mix(vec3f(1.0, 0.8, 0.5), vec3f(0.6, 0.8, 1.0), b.seed) * disc * (0.6 + 0.4 * sin(t * 2.0 + b.seed * 30.0)) * 0.4 * a;
+                }
+            }
+            case 45u: {
+                for (var k = 0; k < 3; k++) {
+                    let b = rising(vec2f(uv.x, 1.0 - uv.y), t * 1.4, 7.0 + f32(k) * 4.0, f32(k) + 9.0);
+                    let q = abs(turned(b.at, t * 4.0 * (b.seed - 0.5) + b.seed * 40.0));
+                    // Narrower and wider as it tumbles.
+                    let hit = step(q.x, 0.5) * step(q.y, 0.3 * abs(sin(t * 5.0 + b.seed * 50.0)) + 0.05) * step(0.4, b.seed);
+                    c = mix(c, rainbow(b.seed * 7.0), hit * a);
+                }
+            }
+            case 46u: {
+                for (var k = 0; k < 2; k++) {
+                    let b = rising(uv, t, 5.0 + f32(k) * 4.0, f32(k) + 13.0);
+                    let hit = smoothstep(0.04, -0.04, heart(vec2f(b.at.x, -b.at.y) * 0.6 + vec2f(0.0, 0.5))) * step(0.4, b.seed);
+                    c = mix(c, mix(vec3f(1.0, 0.25, 0.4), vec3f(1.0, 0.6, 0.75), b.seed), hit * a);
+                }
+            }
+            case 47u: {
+                // How far from the edges of the picture.
+                let q = wide * 0.5 - abs((uv - 0.5) * wide) - 0.06;
+                let on = (abs(q.x) < 0.004 && q.y > -0.004 && q.y < 0.1) || (abs(q.y) < 0.004 && q.x > -0.004 && q.x < 0.1);
+                c = mix(c, vec3f(1.0), select(0.0, a, on));
+                let light = smoothstep(0.016, 0.013, distance(uv * wide, vec2f(0.11, 0.11))) * step(0.5, fract(t));
+                c = mix(c, vec3f(1.0, 0.1, 0.1), light * a);
+                c *= 1.0 - 0.12 * a * step(0.5, fract(uv.y * 180.0));
             }
             default: {}
         }
