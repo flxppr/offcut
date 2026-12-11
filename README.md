@@ -70,6 +70,10 @@ quit
 
 Offcut is written from scratch. It contains no code or assets from any other editor.
 
+## Credits
+
+The Akihabara sample picture on the library tiles is "Sotokanda, Akihabara Electric Town at night" by Phineyes, from [Wikimedia Commons](https://commons.wikimedia.org/w/index.php?curid=144975426), released under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
+
 ## License
 
 [MIT](LICENSE)

@@ -117,9 +117,14 @@ pub const STICKERS: &str = "😀😂🤣😊😍🥰😘😜🤪😎🤩🥳😏
 ⚽🏀🏈🎾🎮🎲🎯🏆🥇🎸🎧🎤🎬📷📱💻⏰💡💰💵💎🔑🔒🎁🎈🎉🎊👑💍👟🚗🚀⛵🏠🗽\
 ✅❌❓❗⚠🚫🔴🟠🟡🟢🔵🟣⚫⚪➡⬅⬆⬇🔄▶⏸🔔🔊🏁📌📍";
 
-/// The pictures on the library's tiles: 0 is a sunset, 1 the sea by day.
+/// The pictures on the library's tiles: 0 is Akihabara at night, 1 the sea by day.
 pub fn sample(n: u8) -> (u32, u32, Vec<u8>) {
     let (w, h) = (192, 108);
+    // Akihabara Electric Town at night, by Phineyes, Wikimedia Commons, CC0 1.0;
+    // cropped to 16:9 and reduced to raw RGBA.
+    if n == 0 {
+        return (w as u32, h as u32, include_bytes!("akihabara.rgba").to_vec());
+    }
     let mix = |a: [f32; 3], b: [f32; 3], k: f32| std::array::from_fn::<f32, 3, _>(|i| a[i] + (b[i] - a[i]) * k.clamp(0.0, 1.0));
     let mut out = Vec::with_capacity(w * h * 4);
     for py in 0..h {
