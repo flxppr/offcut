@@ -73,8 +73,9 @@ enum Job {
 }
 
 struct ExportForm {
-    /// mp4, gif or mp3.
+    /// mp4, mov, gif or mp3.
     kind: &'static str,
+    fps: u32,
     /// Length of the short side.
     size: u32,
     encoder: String,
@@ -451,22 +452,21 @@ impl App {
     }
     /// Makes a clip as loud as videos usually are.
     pub fn normalize(&mut self, id: u64, ctx: &egui::Context) {
-        self.listen_to(id, ctx, |m, from, len| (Msg::Loud, bake::loudness(m, from, len)));
+        self.listen_to(id, ctx, move |m, from, len| Msg::Loud(id, from, bake::loudness(m, from, len)));
     }
     /// Cuts a clip wherever the picture changes to something else.
     pub fn split_scenes(&mut self, id: u64, ctx: &egui::Context) {
         self.say("Looking for cuts…");
-        self.listen_to(id, ctx, |m, from, len| (Msg::Scenes, bake::scenes(m, from, len)));
+        self.listen_to(id, ctx, move |m, from, len| Msg::Scenes(id, from, bake::scenes(m, from, len)));
     }
     /// Finds something out about the piece of the file a clip plays.
-    fn listen_to<T: Send + 'static>(&mut self, id: u64, ctx: &egui::Context, find: fn(&Media, f64, f64) -> (fn(u64, f64, T) -> Msg, T)) {
+    fn listen_to(&mut self, id: u64, ctx: &egui::Context, find: impl FnOnce(&Media, f64, f64) -> Msg + Send + 'static) {
         let Some((c, m)) = self.project.clip(id).and_then(|c| Some((c, self.project.media_of(c)?.clone()))) else { return };
         let (from, len) = (c.src_in, c.speed.travelled(c.dur));
         self.busy += 1;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let (msg, found) = find(&m, from, len);
-            tx.send(msg(id, from, found)).ok();
+            tx.send(find(&m, from, len)).ok();
             ctx.request_repaint();
         });
     }
@@ -823,7 +823,7 @@ impl App {
     fn start_form(&mut self) {
         if self.project.duration() > 0.0 {
             let size = self.project.height.min(self.project.width);
-            self.export = Some(ExportForm { kind: "mp4", size, encoder: self.encoders[0].0.into(), quality: 18, running: None });
+            self.export = Some(ExportForm { kind: "mp4", fps: self.project.fps, size, encoder: self.encoders[0].0.into(), quality: 18, running: None });
         }
     }
     fn name(&self) -> String {
@@ -1434,6 +1434,17 @@ impl App {
                 if ui.button("Import…").clicked() {
                     self.pick_files();
                 }
+                if ui.button("Export captions…").on_hover_text("All texts, as an SRT file").clicked() {
+                    let srt = captions::write(&self.project);
+                    if srt.is_empty() {
+                        self.say("There is no text on the timeline.");
+                    } else if let Some(path) = rfd::FileDialog::new().add_filter("Captions", &["srt"]).set_file_name(format!("{}.srt", self.name())).save_file() {
+                        self.say(match std::fs::write(path.with_extension("srt"), srt) {
+                            Ok(()) => "Captions exported.".into(),
+                            Err(e) => format!("Could not write it: {e}"),
+                        });
+                    }
+                }
                 if ui.add_enabled(self.project.duration() > 0.0, egui::Button::new("Export still frame…")).clicked()
                     && let Some(path) = rfd::FileDialog::new().add_filter("Picture", &["png"]).set_file_name("frame.png").save_file()
                 {
@@ -2026,17 +2037,17 @@ impl App {
 
     /// False when it was cancelled.
     fn export_form(&mut self, ui: &mut egui::Ui, form: &mut ExportForm) -> bool {
-        const QUALITY: [(u32, &str); 4] = [(14, "Best"), (18, "High"), (23, "Medium"), (28, "Small file")];
+        const QUALITY: [(u32, &str); 4] = [(14, "Highest"), (18, "Higher"), (23, "Recommended"), (28, "Lower")];
         let (pw, ph) = (self.project.width as f64, self.project.height as f64);
         let size = |short: u32| {
             let k = short as f64 / pw.min(ph);
             ((pw * k).round() as u32 & !1, (ph * k).round() as u32 & !1)
         };
         let label = |short: u32| format!("{} × {}", size(short).0, size(short).1);
-        const KINDS: [(&str, &str); 3] = [("mp4", "Video (MP4)"), ("gif", "Moving picture (GIF)"), ("mp3", "Sound only (MP3)")];
+        const KINDS: [(&str, &str); 4] = [("mp4", "Video (MP4)"), ("mov", "Video (MOV)"), ("gif", "Moving picture (GIF)"), ("mp3", "Sound only (MP3)")];
         let before = form.kind;
         egui::Grid::new("export form").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-            ui.label("Kind");
+            ui.label("Format");
             let name = KINDS.iter().find(|k| k.0 == form.kind).map_or("", |k| k.1);
             egui::ComboBox::from_id_salt("kind").width(200.0).selected_text(name).show_ui(ui, |ui| {
                 for (kind, name) in KINDS {
@@ -2047,7 +2058,7 @@ impl App {
             if form.kind == "mp3" {
                 return;
             }
-            ui.label("Size");
+            ui.label("Resolution");
             egui::ComboBox::from_id_salt("size").width(200.0).selected_text(label(form.size)).show_ui(ui, |ui| {
                 for s in [240, 360, 480, 720, 1080, 1440, 2160] {
                     ui.selectable_value(&mut form.size, s, label(s));
@@ -2057,7 +2068,17 @@ impl App {
             if form.kind == "gif" {
                 return;
             }
-            ui.label("Encoder");
+            ui.label("Frame rate");
+            egui::ComboBox::from_id_salt("rate").width(200.0).selected_text(format!("{}fps", form.fps)).show_ui(ui, |ui| {
+                let mut all = vec![24, 25, 30, 50, 60, self.project.fps];
+                all.sort();
+                all.dedup();
+                for fps in all {
+                    ui.selectable_value(&mut form.fps, fps, format!("{fps}fps"));
+                }
+            });
+            ui.end_row();
+            ui.label("Codec");
             let name = self.encoders.iter().find(|e| e.0 == form.encoder).map_or("", |e| e.1);
             egui::ComboBox::from_id_salt("encoder").width(200.0).selected_text(name).show_ui(ui, |ui| {
                 for (id, name) in &self.encoders {
@@ -2065,7 +2086,7 @@ impl App {
                 }
             });
             ui.end_row();
-            ui.label("Quality");
+            ui.label("Bit rate");
             let name = QUALITY.iter().find(|q| q.0 == form.quality).map_or("", |q| q.1);
             egui::ComboBox::from_id_salt("quality").width(200.0).selected_text(name).show_ui(ui, |ui| {
                 for (q, name) in QUALITY {
@@ -2087,7 +2108,7 @@ impl App {
                     self.pause();
                     let (width, height) = size(form.size);
                     let s = Settings { path: path.with_extension(form.kind), width, height, encoder: form.encoder.clone(), quality: form.quality };
-                    form.running = Some((self.start_export(s, ui.ctx()), Instant::now()));
+                    form.running = Some((self.start_export(s, form.fps, ui.ctx()), Instant::now()));
                 }
             }
             keep = !ui.button("Cancel").clicked();
@@ -2095,12 +2116,13 @@ impl App {
         keep
     }
 
-    fn start_export(&self, s: Settings, ctx: &egui::Context) -> Arc<Progress> {
+    fn start_export(&self, s: Settings, fps: u32, ctx: &egui::Context) -> Arc<Progress> {
         let progress = Arc::new(Progress::default());
-        let (p, prog, tx, ctx) = (self.project.clone(), progress.clone(), self.tx.clone(), ctx.clone());
+        let (mut p, prog, tx, ctx) = (self.project.clone(), progress.clone(), self.tx.clone(), ctx.clone());
         let (device, queue) = (self.gpu.device.clone(), self.gpu.queue.clone());
         std::thread::spawn(move || {
             let mut comp = Compositor::new(device, queue);
+            p.fps = fps;
             tx.send(Msg::Exported(export::run(&p, &s, &mut comp, &prog).map(|()| s.path))).ok();
             ctx.request_repaint();
         });
@@ -2113,7 +2135,7 @@ impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         if let Some(path) = crate::robot::step(ctx, input) {
             let s = Settings { path: path.into(), width: 1280, height: 720, encoder: self.encoders.last().unwrap().0.into(), quality: 18 };
-            self.start_export(s, ctx);
+            self.start_export(s, self.project.fps, ctx);
         }
     }
 

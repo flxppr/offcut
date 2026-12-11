@@ -10,9 +10,13 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// FFmpeg encoder names, best first, with what to call them.
-pub const ENCODERS: [(&str, &str); 6] = [
+pub const ENCODERS: [(&str, &str); 10] = [
     ("libx264", "H.264 (processor)"),
-    ("libx265", "H.265 (processor)"),
+    ("libx265", "HEVC (processor)"),
+    ("libsvtav1", "AV1 (processor)"),
+    ("hevc_amf", "HEVC (AMD graphics card)"),
+    ("hevc_nvenc", "HEVC (NVIDIA graphics card)"),
+    ("hevc_qsv", "HEVC (Intel graphics)"),
     ("h264_amf", "H.264 (AMD graphics card)"),
     ("h264_nvenc", "H.264 (NVIDIA graphics card)"),
     ("h264_qsv", "H.264 (Intel graphics)"),
@@ -80,7 +84,7 @@ pub fn run(p: &Project, s: &Settings, comp: &mut Compositor, progress: &Progress
         encode(&mut c, s, frames as f64 / p.fps as f64);
     }
     // Only a finished export gets the real name.
-    let part = s.path.with_extension(if gif { "part.gif" } else { "part.mp4" });
+    let part = s.path.with_extension(format!("part.{}", if gif || kind == "mov" { &kind } else { "mp4" }));
     let mut child = c
         .arg(&part)
         .stdin(Stdio::piped())
@@ -152,13 +156,15 @@ fn encode(c: &mut Command, s: &Settings, secs: f64) {
     let q = s.quality.to_string();
     c.args(["-map", "0:v", "-map", "[mix]", "-vf", "format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709", "-c:v", &s.encoder]);
     match s.encoder.as_str() {
-        "h264_amf" => c.args(["-rc", "cqp", "-qp_i", &q, "-qp_p", &q, "-quality", "quality"]),
-        "h264_nvenc" => c.args(["-rc", "vbr", "-cq", &q, "-preset", "p5"]),
-        "h264_qsv" => c.args(["-global_quality", &q]),
+        "h264_amf" | "hevc_amf" => c.args(["-rc", "cqp", "-qp_i", &q, "-qp_p", &q, "-quality", "quality"]),
+        "h264_nvenc" | "hevc_nvenc" => c.args(["-rc", "vbr", "-cq", &q, "-preset", "p5"]),
+        "h264_qsv" | "hevc_qsv" => c.args(["-global_quality", &q]),
         "h264_videotoolbox" => c.args(["-q:v", &(100 - s.quality * 2).to_string()]),
+        // It counts quality differently.
+        "libsvtav1" => c.args(["-crf", &(s.quality + 10).to_string(), "-preset", "8"]),
         _ => c.args(["-crf", &q, "-preset", "medium"]),
     };
-    if s.encoder == "libx265" {
+    if s.encoder == "libx265" || s.encoder.starts_with("hevc") {
         c.args(["-tag:v", "hvc1"]); // or Apple players refuse it
     }
     c.args(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]);
