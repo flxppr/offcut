@@ -27,8 +27,11 @@ pub enum Ease {
     Back,
     Bounce,
     Spring,
+    /// A drawn curve: two handles, each across and up, both from 0 to 1 across.
+    Curve([f32; 4]),
 }
 impl Ease {
+    /// The ready-made ones.
     pub const ALL: [Ease; 8] = [Ease::Linear, Ease::Smooth, Ease::In, Ease::Out, Ease::Back, Ease::Bounce, Ease::Spring, Ease::Hold];
     pub fn apply(self, u: f64) -> f64 {
         match self {
@@ -39,6 +42,18 @@ impl Ease {
             Ease::Hold => 0.0,
             Ease::Back => 1.0 + 2.7 * (u - 1.0).powi(3) + 1.7 * (u - 1.0).powi(2),
             Ease::Bounce => bounce(u),
+            Ease::Curve(_) if u <= 0.0 || u >= 1.0 => u.clamp(0.0, 1.0),
+            Ease::Curve([x1, y1, x2, y2]) => {
+                let along = |a: f32, b: f32, s: f64| 3.0 * (1.0 - s).powi(2) * s * a as f64 + 3.0 * (1.0 - s) * s * s * b as f64 + s.powi(3);
+                // Going across never turns back, so halving finds the spot.
+                let (x1, x2) = (x1.clamp(0.0, 1.0), x2.clamp(0.0, 1.0));
+                let (mut lo, mut hi) = (0.0, 1.0);
+                for _ in 0..40 {
+                    let mid = (lo + hi) / 2.0;
+                    if along(x1, x2, mid) < u { lo = mid } else { hi = mid }
+                }
+                along(y1, y2, hi)
+            }
             Ease::Spring => 1.0 - (1.0 - u).powi(2) * (u * 14.0).cos(),
         }
     }
@@ -711,6 +726,12 @@ impl Clip {
         }
         self.look_keys.iter_mut().filter(|k| (k.t - t).abs() < tol).for_each(|k| k.ease = ease);
     }
+    /// How the clip moves on from the keyframe at `t`, if there is one.
+    pub fn ease_at(&self, t: f64, tol: f64) -> Option<Ease> {
+        let all = [&self.x, &self.y, &self.scale, &self.rotation, &self.opacity, &self.volume, &self.speed];
+        let looks = self.look_keys.iter().map(|k| (k.t, k.ease));
+        all.into_iter().flat_map(|a| &a.keys).map(|k| (k.t, k.ease)).chain(looks).find(|k| (k.0 - t).abs() < tol).map(|k| k.1)
+    }
     /// Moves every keyframe at `from` to `to`.
     pub fn move_keys(&mut self, from: f64, to: f64, tol: f64) {
         for a in self.anims_mut() {
@@ -979,8 +1000,21 @@ impl Project {
         left.dur = t - left.start;
         left.fade_out = 0.0;
         left.leave = None;
+        // It has to be over when the piece is.
+        left.transition.iter_mut().for_each(|t| t.dur = t.dur.min(left.dur));
         self.tracks[ti].insert(right);
         Some(new)
+    }
+    /// Cuts a clip on every beat that is marked anywhere. Says into how many pieces.
+    pub fn cut_on_beats(&mut self, id: u64) -> usize {
+        let Some(c) = self.clip(id) else { return 0 };
+        let (start, end, frame) = (c.start, c.end(), self.frame());
+        let mut beats: Vec<f64> = self.tracks.iter().flat_map(|t| &t.clips).flat_map(Clip::beat_times).map(|t| self.snap(t)).collect();
+        beats.retain(|t| *t > start + frame / 2.0 && *t < end - frame / 2.0);
+        beats.sort_by(f64::total_cmp);
+        beats.dedup_by(|a, b| *a - *b < frame * 2.0);
+        // From the back, so that the clip in front keeps its name.
+        beats.iter().rev().filter(|t| self.split(id, **t).is_some()).count() + 1
     }
     /// Starts a clip with a transition, or with none.
     ///
@@ -1429,9 +1463,11 @@ mod tests {
 
     #[test]
     fn every_way_to_move_arrives() {
-        for e in Ease::ALL.into_iter().filter(|e| *e != Ease::Hold) {
+        for e in Ease::ALL.into_iter().filter(|e| *e != Ease::Hold).chain([Ease::Curve([0.7, 0.0, 0.3, 1.0]), Ease::Curve([0.0, 2.0, 1.0, -1.0])]) {
             assert!(e.apply(0.0).abs() < 1e-9 && (e.apply(1.0) - 1.0).abs() < 1e-9, "{e:?}");
         }
+        // A curve with its handles on the line is the line.
+        assert!((Ease::Curve([0.2, 0.2, 0.8, 0.8]).apply(0.37) - 0.37).abs() < 1e-6);
         let mut speed = Anim::new(1.0);
         speed.keys = vec![Key { t: 0.0, v: 4.0, ease: Ease::Spring }, Key { t: 1.0, v: 0.1, ease: Ease::Spring }];
         assert!(speed.pieces(0.0, 2.0).iter().all(|p| p.speed > 0.0));
@@ -1453,6 +1489,20 @@ mod tests {
         other.dress_like(&c);
         assert_eq!((other.start, other.dur, other.speed.base, other.look.brightness, other.x.keys.len()), (6.0, 3.0, 2.0, 0.5, 1));
         assert_eq!(other.source, Source::Media(1));
+    }
+
+    #[test]
+    fn clips_can_be_cut_on_the_beat() {
+        let mut p = project();
+        let mut song = Clip::new(8, Source::Media(1), 0.0, 10.0);
+        song.beats = vec![0.5, 1.5, 2.5, 4.0, 5.0, 9.0];
+        p.tracks[2].insert(song);
+        assert_eq!(p.cut_on_beats(2), 4);
+        assert_eq!(p.tracks[0].clips.iter().map(|c| (c.start, c.src_in)).collect::<Vec<_>>(), [(1.0, 0.0), (1.5, 0.5), (2.5, 1.5), (4.0, 3.0)]);
+        assert_eq!(p.tracks[2].clips.len(), 1, "the song stays whole");
+        p.clip_mut(2).unwrap().transition = Some(Transition::new(TransitionKind::Wipe, 0.5));
+        p.split(2, 1.2).unwrap();
+        assert!((p.clip(2).unwrap().transition.unwrap().dur - 0.2).abs() < 1e-9);
     }
 
     #[test]

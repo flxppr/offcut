@@ -130,6 +130,16 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
                     ui.color_edit_button_srgba_unmultiplied(&mut f.bottom);
                 });
             }
+            if let Some(mut e) = c.ease_at(t, frame / 2.0) {
+                let old = e;
+                row(ui, "Movement", |ui| {
+                    eases(ui, "all eases", &mut e);
+                    draw_button(ui, &mut e);
+                });
+                if e != old {
+                    c.set_ease(t, e, frame / 2.0);
+                }
+            }
             section(ui, "Position", true, |ui| {
                 let pct = |ui: &mut egui::Ui, name, a: &mut Anim, range, reset| animated(ui, name, a, t, frame, 100.0, "%", range, reset);
                 if !adjust {
@@ -257,6 +267,10 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
             }
             if seen {
                 ui.add_space(4.0);
+                let slowest = c.speed.keys.iter().map(|k| k.v).fold(c.speed.base, f64::min);
+                if slowest < 0.95 && ui.button("Smooth the slow motion").on_hover_text("Makes a copy with new pictures in between. This takes a while.").clicked() {
+                    bake = Some(Bake::Smooth((app.project.fps as f64 / slowest).min(240.0) as u32));
+                }
                 ui.horizontal(|ui| {
                     if ui.button("Reverse").on_hover_text("Makes a backwards copy of this piece").clicked() {
                         bake = Some(Bake::Reverse);
@@ -481,7 +495,10 @@ fn look_key(ui: &mut egui::Ui, c: &mut Clip, t: f64, frame: f64) {
         }
         let fresh = c.look_keys.is_empty();
         match c.look_keys.iter_mut().find(|k| (k.t - t).abs() < tol) {
-            Some(k) => eases(ui, "look ease", &mut k.ease),
+            Some(k) => {
+                eases(ui, "look ease", &mut k.ease);
+                draw_button(ui, &mut k.ease);
+            }
             None if fresh => _ = ui.weak("Animates looks, crop and mask"),
             None => {}
         }
@@ -542,12 +559,53 @@ fn animated(ui: &mut egui::Ui, name: &str, a: &mut Anim, t: f64, frame: f64, sca
     });
 }
 
+/// Two handles to pull, for how a move speeds up and slows down.
+fn graph(ui: &mut egui::Ui, h: &mut [f32; 4]) {
+    let (rect, r) = ui.allocate_exact_size(vec2(200.0, 200.0), egui::Sense::click_and_drag());
+    let inner = rect.shrink2(vec2(20.0, 46.0));
+    let at = |x: f32, y: f32| pos2(inner.left() + inner.width() * x, inner.bottom() - inner.height() * y);
+    let held = ui.scope_id().with("handle");
+    if r.drag_started()
+        && let Some(p) = ui.input(|i| i.pointer.press_origin())
+    {
+        let second = p.distance(at(h[2], h[3])) < p.distance(at(h[0], h[1]));
+        ui.data_mut(|d| d.insert_temp(held, second as usize * 2));
+    }
+    if r.dragged()
+        && let Some(p) = r.interact_pointer_pos()
+    {
+        let i = ui.data(|d| d.get_temp::<usize>(held)).unwrap_or(0);
+        h[i] = ((p.x - inner.left()) / inner.width()).clamp(0.0, 1.0);
+        h[i + 1] = ((inner.bottom() - p.y) / inner.height()).clamp(-0.4, 1.4);
+    }
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 4.0, Color32::from_gray(18));
+    p.rect_stroke(inner, 0.0, egui::Stroke::new(1.0, Color32::from_gray(55)), egui::StrokeKind::Inside);
+    let curve = Ease::Curve(*h);
+    let line = (0..=48).map(|i| i as f32 / 48.0).map(|u| at(u, curve.apply(u as f64) as f32)).collect();
+    p.add(egui::Shape::line(line, egui::Stroke::new(2.0, ACCENT)));
+    for (from, to) in [(at(0.0, 0.0), at(h[0], h[1])), (at(1.0, 1.0), at(h[2], h[3]))] {
+        p.line_segment([from, to], egui::Stroke::new(1.0, Color32::from_gray(150)));
+        p.circle_filled(to, 6.0, Color32::WHITE);
+    }
+}
+
 fn eases(ui: &mut egui::Ui, id: &str, ease: &mut Ease) {
-    egui::ComboBox::from_id_salt(id).width(64.0).selected_text(ease_name(*ease)).show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt(id).width(64.0).height(320.0).selected_text(ease_name(*ease)).show_ui(ui, |ui| {
         for e in Ease::ALL {
             ui.selectable_value(ease, e, ease_name(e));
         }
+        let drawn = if let Ease::Curve(_) = ease { *ease } else { Ease::Curve([0.7, 0.0, 0.3, 1.0]) };
+        ui.selectable_value(ease, drawn, ease_name(drawn));
     });
+}
+
+/// Opens the curve to draw on.
+fn draw_button(ui: &mut egui::Ui, ease: &mut Ease) {
+    if let Ease::Curve(h) = ease {
+        let stays = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        egui::containers::menu::MenuButton::new("Graph").config(stays).ui(ui, |ui| graph(ui, h));
+    }
 }
 
 pub fn ease_name(e: Ease) -> &'static str {
@@ -560,6 +618,7 @@ pub fn ease_name(e: Ease) -> &'static str {
         Ease::Back => "Overshoot",
         Ease::Bounce => "Bounce",
         Ease::Spring => "Spring",
+        Ease::Curve(_) => "Custom",
     }
 }
 

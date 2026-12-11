@@ -115,19 +115,27 @@ fn tempo(mut speed: f64) -> String {
 /// The volume as an FFmpeg expression of `t`, for sound that starts `skip` seconds into the clip.
 fn volume_expr(a: &Anim, skip: f64) -> String {
     let Some(last) = a.keys.last() else { return format!("{:.4}", a.base) };
+    // FFmpeg has no words for the fancier curves, so those become short straight lines.
+    let mut keys = vec![];
+    for w in a.keys.windows(2) {
+        if matches!(w[0].ease, Ease::Linear | Ease::Smooth | Ease::In | Ease::Out | Ease::Hold) {
+            keys.push(w[0]);
+        } else {
+            let at = |i: i32| w[0].t + (w[1].t - w[0].t) * i as f64 / 16.0;
+            keys.extend((0..16).map(|i| crate::model::Key { t: at(i), v: a.at(at(i)), ease: Ease::Linear }));
+        }
+    }
+    keys.push(*last);
     let mut e = format!("{:.4}", last.v);
-    for w in a.keys.windows(2).rev() {
+    for w in keys.windows(2).rev() {
         let (k, n) = (w[0], w[1]);
         let u = format!("((t+{skip:.4}-{:.4})/{:.4})", k.t, n.t - k.t);
         let shape = match k.ease {
             Ease::Linear => u,
             Ease::Smooth => format!("({u}*{u}*(3-2*{u}))"),
             Ease::In => format!("pow({u},3)"),
-            // A volume that bounces is no use to anybody.
-            Ease::Out | Ease::Bounce => format!("(1-pow(1-{u},3))"),
-            Ease::Back => format!("(1+2.7*pow({u}-1,3)+1.7*pow({u}-1,2))"),
-            Ease::Spring => format!("(1-pow(1-{u},2)*cos(14*{u}))"),
-            Ease::Hold => "0".into(),
+            Ease::Out => format!("(1-pow(1-{u},3))"),
+            _ => "0".into(),
         };
         e = format!("if(lt(t+{skip:.4},{:.4}),{:.4}+{:.4}*{shape},{e})", n.t, k.v, n.v - k.v);
     }

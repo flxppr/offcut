@@ -352,7 +352,11 @@ impl App {
         {
             self.busy += 1;
             self.jobs.send(Job::Bake(clip, m.clone(), c.src_in, c.speed.travelled(c.dur), what)).ok();
-            self.say(if what == Bake::Reverse { "Reversing…" } else { "Stabilizing…" });
+            self.say(match what {
+                Bake::Reverse => "Reversing…",
+                Bake::Steady => "Stabilizing…",
+                Bake::Smooth(_) => "Smoothing the slow motion. This takes a while…",
+            });
         }
     }
     /// Asks for a file to show in a clip instead of what is there.
@@ -364,6 +368,12 @@ impl App {
             tx.send(Msg::Swap(id, ffmpeg::probe(&path, 0))).ok();
             ctx.request_repaint();
         });
+    }
+    pub fn cut_on_beats(&mut self, id: u64) {
+        match self.project.cut_on_beats(id) {
+            0 | 1 => self.say("There are no beats to cut on. Select the music and use Mark beats, in its Sound tab."),
+            n => self.say(format!("Cut into {n} pieces.")),
+        }
     }
     /// Gives the selected clips the look that was copied.
     pub fn paste_style(&mut self) {

@@ -286,9 +286,21 @@ impl<'a> Builder<'a> {
                     continue;
                 }
             };
-            for q in list(&k["keyframe_list"]) {
-                let ease = if text(&q["curveType"]) == "Line" { Ease::Linear } else { Ease::Smooth };
-                a.keys.push(Key { t: secs(&q["time_offset"]), v: num(&q["values"][0]) * by, ease });
+            let points = list(&k["keyframe_list"]);
+            for (i, q) in points.iter().enumerate() {
+                let (t, v) = (secs(&q["time_offset"]), num(&q["values"][0]));
+                let ease = match points.get(i + 1) {
+                    _ if text(&q["curveType"]) == "Line" => Ease::Linear,
+                    // The handles are so many microseconds and so much further than the keyframes themselves.
+                    Some(n) => {
+                        let (dt, dv) = (secs(&n["time_offset"]) - t, num(&n["values"][0]) - v);
+                        let share = |x: f64, of: f64| if of.abs() < 1e-9 { 0.0 } else { (x / of).clamp(-2.0, 2.0) as f32 };
+                        let (a, b) = (&q["right_control"], &n["left_control"]);
+                        Ease::Curve([share(secs(&a["x"]), dt), share(num(&a["y"]), dv), 1.0 + share(secs(&b["x"]), dt), 1.0 + share(num(&b["y"]), dv)])
+                    }
+                    None => Ease::Smooth,
+                };
+                a.keys.push(Key { t, v: v * by, ease });
             }
             a.keys.sort_by(|a, b| a.t.total_cmp(&b.t));
             a.keys.dedup_by(|b, a| b.t - a.t < 1e-6);

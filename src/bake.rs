@@ -8,13 +8,19 @@ use std::process::Command;
 pub enum Bake {
     Reverse,
     Steady,
+    /// Enough new pictures in between for this many a second.
+    Smooth(u32),
 }
 
 /// Makes the new file in `dir` from `len` seconds of `m`, starting at `from`.
 pub fn run(m: &Media, from: f64, len: f64, what: Bake, dir: &Path) -> Result<PathBuf, String> {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let stem = m.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let word = if what == Bake::Reverse { "reversed" } else { "steady" };
+    let word = match what {
+        Bake::Reverse => "reversed",
+        Bake::Steady => "steady",
+        Bake::Smooth(_) => "smooth",
+    };
     let dir = dir.join(stamp.to_string());
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let out = dir.join(format!("{stem} {word}.mkv"));
@@ -26,6 +32,7 @@ pub fn run(m: &Media, from: f64, len: f64, what: Bake, dir: &Path) -> Result<Pat
     let result = match what {
         Bake::Reverse => reverse(&source, from, len, &work, &out),
         Bake::Steady => steady(&source, from, len, &work, &out),
+        Bake::Smooth(fps) => smooth(&source, from, len, fps, &work, &out),
     };
     std::fs::remove_dir_all(&work).ok();
     if result.is_err() {
@@ -92,5 +99,11 @@ fn steady(source: &Path, from: f64, len: f64, work: &Path, out: &Path) -> Result
     go(look)?;
     let mut c = ffmpeg(source, from, len, work);
     c.args(["-vf", "vidstabtransform=input=shake.trf:smoothing=30:optzoom=1:interpol=bicubic"]).args(KEEP).arg(out);
+    go(c)
+}
+
+fn smooth(source: &Path, from: f64, len: f64, fps: u32, work: &Path, out: &Path) -> Result<(), String> {
+    let mut c = ffmpeg(source, from, len, work);
+    c.args(["-vf", &format!("minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1")]).args(KEEP).arg(out);
     go(c)
 }
