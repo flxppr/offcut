@@ -21,7 +21,7 @@ pub fn mix(p: &Project, from: f64, first: usize, c: &mut Command) -> String {
         for (i, clip) in track.clips.iter().enumerate() {
             let Some(m) = p.media_of(clip).filter(|m| m.has_audio && !clip.muted) else { continue };
             // A transition lets this clip ring out under the next one.
-            let tail = track.clips.get(i + 1).filter(|n| (n.start - clip.end()).abs() < 1e-3).and_then(|n| n.transition).map_or(0.0, |t| t.dur);
+            let tail = track.clips.get(i + 1).filter(|n| (n.start - clip.end()).abs() < 1e-3).and_then(|n| n.crossing()).map_or(0.0, |t| t.dur);
             let end = clip.end() + tail;
             let skip = (from - clip.start).max(0.0);
             let len = end - clip.start - skip;
@@ -47,7 +47,7 @@ pub fn mix(p: &Project, from: f64, first: usize, c: &mut Command) -> String {
             }
             f += &voiced(clip);
             f += &format!(",volume='{}':eval=frame", volume_expr(&clip.volume, skip));
-            let intro = clip.transition.map_or(0.0, |t| t.dur).max(clip.fade_in);
+            let intro = clip.crossing().map_or(0.0, |t| t.dur).max(clip.fade_in);
             // Only fades that have not finished by now; one cut in half starts part-way up.
             if intro > skip {
                 f += &format!(",volume='min(1,(t+{skip:.6})/{intro:.6})':eval=frame");

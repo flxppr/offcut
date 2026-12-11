@@ -660,6 +660,10 @@ impl Clip {
     pub fn anims_mut(&mut self) -> [&mut Anim; 7] {
         [&mut self.speed, &mut self.x, &mut self.y, &mut self.scale, &mut self.rotation, &mut self.opacity, &mut self.volume]
     }
+    /// The transition it starts with, which is over when the clip is.
+    pub fn crossing(&self) -> Option<Transition> {
+        self.transition.filter(|t| t.dur > 0.0).map(|t| Transition { dur: t.dur.min(self.dur), ..t })
+    }
     /// What it looks like at `t` seconds in.
     pub fn look_at(&self, t: f64) -> Look {
         let k = &self.look_keys;
@@ -923,7 +927,9 @@ pub struct Layer<'a> {
 impl Project {
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
         let s = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let p: Project = serde_json::from_str(&s).map_err(|e| format!("not an Offcut project: {e}"))?;
+        let mut p: Project = serde_json::from_str(&s).map_err(|e| format!("not an Offcut project: {e}"))?;
+        // Nobody should lose a project to a rounding error.
+        p.tracks.iter_mut().flat_map(|t| &mut t.clips).filter(|c| c.start < 0.0 && c.start > -1e-3).for_each(|c| c.start = 0.0);
         p.validate()?;
         Ok(p)
     }
@@ -1004,8 +1010,6 @@ impl Project {
         left.dur = t - left.start;
         left.fade_out = 0.0;
         left.leave = None;
-        // It has to be over when the piece is.
-        left.transition.iter_mut().for_each(|t| t.dur = t.dur.min(left.dur));
         self.tracks[ti].insert(right);
         Some(new)
     }
@@ -1079,7 +1083,10 @@ impl Project {
             }
         };
         if let Some(old) = self.tracks[ti].clips[ci].transition.take() {
-            push(&mut self.tracks[ti].clips, -old.overlap);
+            // The clip before may have changed since, and have less left to show.
+            let room = ci.checked_sub(1).map_or(0.0, |i| self.max_dur(&self.tracks[ti].clips[i]) - self.tracks[ti].clips[i].dur);
+            let by = (old.overlap.min(room).max(0.0) / frame + 1e-6).floor() * frame;
+            push(&mut self.tracks[ti].clips, -by);
         }
         let Some(mut t) = new else { return };
         t.dur = self.snap(t.dur).clamp(frame, self.snap(self.tracks[ti].clips[ci].dur).max(frame));
@@ -1115,7 +1122,8 @@ impl Project {
         if let Some((t, c)) = self.find(id) {
             let gone = self.tracks[t].clips.remove(c);
             if ripple {
-                self.tracks[t].clips[c..].iter_mut().for_each(|c| c.start -= gone.dur);
+                // Adding up fractions can land a hair before the start.
+                self.tracks[t].clips[c..].iter_mut().for_each(|c| c.start = (c.start - gone.dur).max(0.0));
             }
         }
     }
@@ -1127,7 +1135,7 @@ impl Project {
             let Some(i) = track.clips.iter().position(|c| t >= c.start && t < c.end()) else { continue };
             let clip = &track.clips[i];
             let mut new = layer(clip, t, false);
-            if let Some(tr) = clip.transition.filter(|tr| tr.dur > 0.0 && t - clip.start < tr.dur) {
+            if let Some(tr) = clip.crossing().filter(|tr| t - clip.start < tr.dur) {
                 let p = (t - clip.start) / tr.dur;
                 let before = i.checked_sub(1).map(|j| &track.clips[j]).filter(|c| (c.end() - clip.start).abs() < 1e-3);
                 let mut old = before.map(|c| layer(c, t, true));
@@ -1550,7 +1558,7 @@ mod tests {
         assert_eq!(p.tracks[2].clips.len(), 1, "the song stays whole");
         p.clip_mut(2).unwrap().transition = Some(Transition::new(TransitionKind::Wipe, 0.5));
         p.split(2, 1.2).unwrap();
-        assert!((p.clip(2).unwrap().transition.unwrap().dur - 0.2).abs() < 1e-9);
+        assert!((p.clip(2).unwrap().crossing().unwrap().dur - 0.2).abs() < 1e-9);
     }
 
     #[test]
@@ -1572,6 +1580,91 @@ mod tests {
         p.clip_mut(2).unwrap().muted = true;
         p.clip_mut(8).unwrap().volume = Anim::new(1.0);
         assert_eq!((p.quieten(8), p.clip(8).unwrap().volume.at(0.5)), (0, 1.0));
+    }
+
+    /// Everything that has to be true of a project, whatever was done to it.
+    fn sound(p: &Project) -> Result<(), String> {
+        p.validate()?;
+        for tr in &p.tracks {
+            for w in tr.clips.windows(2) {
+                if w[1].start < w[0].end() - 1e-6 {
+                    return Err(format!("clip {} starts at {} but {} ends at {}", w[1].id, w[1].start, w[0].id, w[0].end()));
+                }
+            }
+            for c in &tr.clips {
+                if let Some(m) = p.media_of(c).filter(|m| m.kind != MediaKind::Image)
+                    && c.src_at(c.dur) > m.duration + 0.05
+                {
+                    return Err(format!("clip {} plays up to {} of a file {} long", c.id, c.src_at(c.dur), m.duration));
+                }
+                let sorted = |t: Vec<f64>| t.windows(2).all(|w| w[0] < w[1]);
+                if !c.clone().anims_mut().iter().all(|a| sorted(a.keys.iter().map(|k| k.t).collect())) || !sorted(c.look_keys.iter().map(|k| k.t).collect()) {
+                    return Err(format!("clip {} has keyframes out of order", c.id));
+                }
+            }
+        }
+        let mut t = 0.0;
+        while t < p.duration() {
+            for l in p.layers(t) {
+                if ![l.x, l.y, l.scale, l.rotation, l.opacity, l.local].iter().all(|v| v.is_finite()) {
+                    return Err(format!("clip {} is nowhere at {t}", l.clip.id));
+                }
+            }
+            t += 0.37;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn random_edits_never_break_a_project() {
+        for seed in 0..500u64 {
+            let mut n = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut dice = |sides: u64| {
+                n ^= n << 13;
+                n ^= n >> 7;
+                n ^= n << 17;
+                n % sides
+            };
+            let mut p = project();
+            p.media.push(Media { id: 9, duration: 3.0, ..p.media[0].clone() });
+            let mut song = Clip::new(8, Source::Media(1), 0.0, 10.0);
+            song.beats = (0..20).map(|i| i as f64 * 0.5).collect();
+            p.tracks[2].insert(song);
+            p.next_id = 100;
+            let mut done = vec![];
+            for _ in 0..40 {
+                let ids: Vec<u64> = p.tracks.iter().flat_map(|t| &t.clips).map(|c| c.id).collect();
+                if ids.is_empty() {
+                    break;
+                }
+                let id = ids[dice(ids.len() as u64) as usize];
+                let c = p.clip(id).unwrap();
+                let (start, dur) = (c.start, c.dur);
+                let at = p.snap(start + dur * dice(100) as f64 / 100.0);
+                let what = dice(14);
+                done.push((what, id, at));
+                match what {
+                    0 | 1 => _ = p.split(id, at),
+                    2..=4 => p.set_transition(id, Some(Transition::new(TransitionKind::ALL[dice(24) as usize], 0.1 + dice(20) as f64 / 10.0))),
+                    5 => p.set_transition(id, None),
+                    6 => p.delete(id, dice(2) == 0),
+                    7 if at > start + 1e-6 && at < start + dur - 1e-6 => p.clip_mut(id).unwrap().trim_left(at),
+                    8 if at > start + 1e-6 => p.clip_mut(id).unwrap().dur = at - start,
+                    9 => p.clip_mut(id).unwrap().toggle_key(at - start, 0.01, [Keyed::Place, Keyed::Look, Keyed::Sound][dice(3) as usize]),
+                    10 => p.clip_mut(id).unwrap().move_keys(0.0, dur / 2.0, 0.01),
+                    11 => _ = p.quieten(id),
+                    12 => _ = p.cut_on_beats(id),
+                    13 => p.replace(id, [1, 9][dice(2) as usize]),
+                    _ => {}
+                }
+                if let Err(e) = sound(&p) {
+                    panic!("seed {seed}: {e}, after {:?}", &done[done.len().saturating_sub(6)..]);
+                }
+            }
+            // And it comes back from disk the same.
+            let again: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+            assert!(again.tracks.len() == p.tracks.len() && sound(&again).is_ok());
+        }
     }
 
     #[test]

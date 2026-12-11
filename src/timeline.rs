@@ -161,7 +161,7 @@ fn hit(app: &App, rows: &[(usize, f32, f32)], pos: Pos2) -> Option<(u64, usize, 
     let grip = REACH.min((b - a) / 4.0);
     let bottom = rows.iter().find(|r| r.0 == i).map_or(0.0, |r| r.1 + r.2);
     let key = c.key_times().into_iter().find(|t| (to_x(app, c.start + t) - pos.x).abs() <= 6.0 && (bottom - KEY_UP - pos.y).abs() <= 6.0);
-    let cross = c.transition.is_some_and(|x| (cross_end(app, c, &x) - pos.x).abs() <= 5.0) && pos.y < bottom - 12.0;
+    let cross = c.crossing().is_some_and(|x| (cross_end(app, c, &x) - pos.x).abs() <= 5.0) && pos.y < bottom - 12.0;
     let what = match pos.x {
         _ if cross => What::Cross(c.id),
         _ if key.is_some() => What::Key(c.id, key.unwrap()),
@@ -559,7 +559,7 @@ fn clip(app: &App, ui: &egui::Ui, lanes: Rect, rect: Rect, tr: &Track, c: &Clip)
             x += 2.0;
         }
     }
-    if let Some(tn) = c.transition {
+    if let Some(tn) = c.crossing() {
         let x = to_x(app, c.start + tn.dur);
         let pts = vec![rect.left_top(), pos2(x, rect.top()), rect.left_bottom()];
         p.add(egui::Shape::convex_polygon(pts, ACCENT.gamma_multiply(0.35), Stroke::NONE));
