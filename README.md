@@ -9,7 +9,7 @@ A small, fast video editor in Rust. One 11 MB program, no account, no cloud, no 
 - **CapCut projects:** File, Open from CapCut. Cuts, keyframes, text, speed, crops and colours come along; what does not is listed
 - **Cutting:** as many tracks as you like, split, trim, ripple delete, snapping, freeze frame, reverse, swap a clip's file, copy a clip's look, undo
 - **Effects:** 33 of them, from glitch and VHS to light leaks and kaleidoscope, up to four on a clip
-- **Filters:** 24 looks, sliders for everything from exposure to hue, and one colour at a time
+- **Filters:** 24 looks, sliders for everything from exposure to hue, curves, and one colour at a time
 - **Transitions:** 24, from the button on every cut, between two videos or two halves of one; drag their end to make them longer
 - **Keyframes:** press K, move the playhead, change something; for place, size, sound, speed, effects, filters, colours, crop and masks. Drag the diamonds to retime them, right-click them for bounce and spring, or draw the curve yourself
 - **Animation:** ways in, ways out and loops for anything on screen

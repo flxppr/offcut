@@ -433,6 +433,7 @@ fn look(ui: &mut egui::Ui, l: &mut Look) -> bool {
         slider(ui, "Fade", &mut l.fade, 0.0..=1.0);
         slider(ui, "Sharpen", &mut l.sharpen, 0.0..=1.0);
     });
+    section(ui, "Curves", false, |ui| curves(ui, &mut l.curves));
     section(ui, "One colour at a time", false, |ui| {
         let id = ui.scope_id().with("hue");
         let mut now = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
@@ -487,6 +488,63 @@ fn look(ui: &mut egui::Ui, l: &mut Look) -> bool {
     reset
 }
 
+/// Five points to pull up and down, from the darkest parts on the left to the brightest on the right.
+fn curves(ui: &mut egui::Ui, all: &mut [[f32; 5]; 4]) {
+    let id = ui.scope_id().with("curve");
+    let mut now = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
+    ui.horizontal(|ui| {
+        for (i, name) in ["All", "Red", "Green", "Blue"].into_iter().enumerate() {
+            ui.selectable_value(&mut now, i, name);
+        }
+        if ui.small_button("Reset").clicked() {
+            all[now] = [0.0; 5];
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, now));
+    let color = [Color32::from_gray(230), Color32::from_rgb(235, 80, 80), Color32::from_rgb(90, 210, 100), Color32::from_rgb(90, 130, 250)][now];
+    let points = &mut all[now];
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width().min(240.0), 170.0), egui::Sense::click_and_drag());
+    let g = rect.shrink(10.0);
+    let x = |i: usize| g.left() + g.width() * i as f32 / 4.0;
+    let y = |v: f32| g.bottom() - g.height() * v;
+    let held = id.with("held");
+    if r.drag_started()
+        && let Some(p) = ui.input(|i| i.pointer.press_origin())
+    {
+        let i = ((p.x - g.left()) / g.width() * 4.0).round().clamp(0.0, 4.0) as usize;
+        ui.data_mut(|d| d.insert_temp(held, i));
+    }
+    if r.dragged()
+        && let Some(p) = r.interact_pointer_pos()
+        && let Some(i) = ui.data(|d| d.get_temp::<usize>(held))
+    {
+        let v = ((g.bottom() - p.y) / g.height()).clamp(0.0, 1.0) - i as f32 / 4.0;
+        points[i] = if v.abs() < 0.015 { 0.0 } else { v };
+    }
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 4.0, Color32::from_gray(18));
+    for i in 0..5 {
+        p.vline(x(i), g.y_range(), egui::Stroke::new(1.0, Color32::from_gray(40)));
+        p.hline(g.x_range(), y(i as f32 / 4.0), egui::Stroke::new(1.0, Color32::from_gray(40)));
+    }
+    let line = (0..=60).map(|k| k as f32 / 60.0).map(|u| pos2(g.left() + g.width() * u, y(curve_at(points, u).clamp(0.0, 1.0)))).collect();
+    p.add(egui::Shape::line(line, egui::Stroke::new(2.0, color)));
+    for (i, v) in points.iter().enumerate() {
+        p.circle(pos2(x(i), y(i as f32 / 4.0 + v)), 5.0, color, egui::Stroke::new(1.0, Color32::BLACK));
+    }
+}
+
+/// The same line as in the shader.
+fn curve_at(p: &[f32; 5], v: f32) -> f32 {
+    let x = v * 4.0;
+    let i = (x as usize).min(3);
+    let f = x - i as f32;
+    let (a, b) = (p[i], p[i + 1]);
+    let from = (b - p[i.saturating_sub(1)]) * if i == 0 { 1.0 } else { 0.5 };
+    let to = (p[(i + 2).min(4)] - a) * if i == 3 { 1.0 } else { 0.5 };
+    v + ((2.0 * f - 3.0) * f * f + 1.0) * a + ((f - 2.0) * f + 1.0) * f * from + (3.0 - 2.0 * f) * f * f * b + (f - 1.0) * f * f * to
+}
+
 /// The diamond for everything about the look at once.
 fn look_key(ui: &mut egui::Ui, c: &mut Clip, t: f64, frame: f64) {
     let tol = frame / 2.0;
@@ -504,7 +562,7 @@ fn look_key(ui: &mut egui::Ui, c: &mut Clip, t: f64, frame: f64) {
                 eases(ui, "look ease", &mut k.ease);
                 draw_button(ui, &mut k.ease);
             }
-            None if fresh => _ = ui.weak("Animates looks, crop and mask"),
+            None if fresh => _ = ui.weak("For looks, crop and masks"),
             None => {}
         }
     });

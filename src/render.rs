@@ -10,9 +10,9 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Not OpenGL: only having its driver loaded made about one exit in thirty crash.
 pub const BACKENDS: wgpu::Backends = wgpu::Backends::PRIMARY;
 /// How many numbers the shader gets for each layer.
-const UNIFORMS: usize = 112;
+const UNIFORMS: usize = 132;
 /// How far apart they are kept for neighbouring layers. Graphics cards want a multiple of 256.
-const STRIDE: u64 = 512;
+const STRIDE: u64 = 768;
 /// How long before a cut the next clip starts loading.
 const PREROLL: f64 = 0.8;
 
@@ -559,9 +559,14 @@ fn uniforms(l: &Layer, k: &Look, size: (f64, f64), nv12: bool, cw: f64, ch: f64,
     for (e, to) in k.effects.iter().zip(out[64..80].as_chunks_mut::<4>().0) {
         to[..3].copy_from_slice(&[e.kind as u8 as f32 + 1.0, e.amount, f(l.local) * e.speed]);
     }
-    for (hue, to) in k.hsl.iter().zip(out[80..].as_chunks_mut::<4>().0) {
+    for (hue, to) in k.hsl.iter().zip(out[80..112].as_chunks_mut::<4>().0) {
         to[..3].copy_from_slice(hue);
     }
+    for (i, c) in k.curves.iter().enumerate() {
+        out[112 + i * 4..116 + i * 4].copy_from_slice(&c[..4]);
+        out[128 + i] = c[4];
+    }
+    out[71] = flag(k.curves.as_flattened().iter().any(|v| *v != 0.0));
     out[67] = flag(k.hsl.as_flattened().iter().any(|v| *v != 0.0));
     out
 }

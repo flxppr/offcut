@@ -385,6 +385,8 @@ pub struct Look {
     pub fade: f32,
     /// Hue, saturation and brightness of one range of colours each, in the order of `HUES`.
     pub hsl: [[f32; 3]; 8],
+    /// How far the curves for everything, red, green and blue are lifted, at five brightnesses each.
+    pub curves: [[f32; 5]; 4],
     pub filter: Option<Filter>,
     pub effects: Vec<Effect>,
     pub vignette: f32,
@@ -417,6 +419,7 @@ impl Default for Look {
             sharpen: 0.0,
             fade: 0.0,
             hsl: [[0.0; 3]; 8],
+            curves: [[0.0; 5]; 4],
             filter: None,
             effects: vec![],
             vignette: 0.0,
@@ -464,6 +467,7 @@ impl Look {
         ];
         out.extend(&mut self.crop);
         out.extend(self.hsl.iter_mut().flatten());
+        out.extend(self.curves.iter_mut().flatten());
         out.extend(self.filter.as_mut().map(|f| &mut f.amount));
         out.extend(self.effects.iter_mut().map(|e| &mut e.amount));
         if let Some(m) = &mut self.mask {

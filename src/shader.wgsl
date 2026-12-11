@@ -16,8 +16,10 @@ struct Layer {
     filt_a: vec4f,    // filter: contrast, saturation, temperature, tint
     filt_b: vec4f,    // filter: shadow colour, fade
     filt_c: vec4f,    // filter: highlight colour, amount
-    list: array<vec4f, 4>, // effects: kind (0 for none), amount, seconds. The first w is 1 when hsl has something in it
+    list: array<vec4f, 4>, // effects: kind (0 for none), amount, seconds. The first w is 1 when hsl has something in it, the second when the curves do
     hsl: array<vec4f, 8>,  // hue, saturation, brightness of one range of colours each
+    curves: array<vec4f, 4>, // how far the curves for everything, red, green and blue are lifted at 0, 1/4, 1/2, 3/4
+    ends: vec4f,           // and at 1
 };
 @group(0) @binding(0) var<uniform> L: Layer;
 @group(1) @binding(0) var tex: texture_2d<f32>;
@@ -357,6 +359,22 @@ fn recoloured(start: vec3f) -> vec3f {
     return clamp(moved * (1.0 + by.z * 0.6 * sure * sqrt(c.y)), vec3f(0.0), vec3f(1.0));
 }
 
+// A smooth line through the five points of a curve.
+fn curved(v: f32, which: i32) -> f32 {
+    let x = clamp(v, 0.0, 1.0) * 4.0;
+    let i = min(i32(x), 3);
+    let f = x - f32(i);
+    var at = array<f32, 5>(0.0, 0.0, 0.0, 0.0, L.ends[which]);
+    for (var k = 0; k < 4; k++) { at[k] = L.curves[which][k]; }
+    let a = at[i];
+    let b = at[i + 1];
+    // As steep at each point as the line between its neighbours.
+    let leaves = (b - at[max(i - 1, 0)]) * select(0.5, 1.0, i == 0);
+    let lands = (at[min(i + 2, 4)] - a) * select(0.5, 1.0, i == 3);
+    let up = ((2.0 * f - 3.0) * f * f + 1.0) * a + ((f - 2.0) * f + 1.0) * f * leaves + (3.0 - 2.0 * f) * f * f * b + (f - 1.0) * f * f * lands;
+    return clamp(v, 0.0, 1.0) + up;
+}
+
 // The ready-made filter.
 fn graded(c: vec3f) -> vec3f {
     if L.filt_c.w <= 0.0 { return c; }
@@ -406,6 +424,9 @@ fn shade(v: V) -> vec4f {
     rgb = mix(vec3f(luma(rgb)), rgb, 1.0 + L.tone.z);
     if L.tone2.y != 0.0 { rgb = hue_turned(rgb, L.tone2.y * 0.5 * TAU); }
     if L.list[0].w > 0.5 { rgb = recoloured(rgb); }
+    if L.list[1].w > 0.5 {
+        for (var k = 0; k < 3; k++) { rgb[k] = curved(curved(rgb[k], 0), k + 1); }
+    }
     rgb = rgb * (1.0 - 0.22 * L.tone3.y) + 0.14 * L.tone3.y;
     rgb = touched(graded(rgb), v.uv, at);
     let q = v.uv - 0.5;

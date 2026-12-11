@@ -549,4 +549,41 @@ mod tests {
         assert!(n > 30, "only {n} pictures in a second");
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn curves_bend_the_colours() {
+        let dir = scratch("curves");
+        let file = make(&dir, "gray.mp4", &["-f", "lavfi", "-i", "color=0x808080:s=320x180:d=1", "-pix_fmt", "yuv420p"]);
+        let mut p = Project { width: 320, height: 180, ..Default::default() };
+        p.media = vec![probe(&file, 1).unwrap()];
+        p.tracks[0].insert(Clip::new(2, Source::Media(1), 0.0, 1.0));
+        let out = dir.join("out.mp4");
+        let mut look = |curves| {
+            p.clip_mut(2).unwrap().look.curves = curves;
+            export(&p, &out);
+            pixel(&out, 0.5, 100, 90).map(|v| v as i32)
+        };
+        let mut all = [[0.0; 5]; 4];
+        all[0][2] = 0.2;
+        let up = look(all);
+        assert!(up.iter().all(|v| (170..190).contains(v)), "everything brighter: {up:?}");
+        let mut red = [[0.0; 5]; 4];
+        red[1][2] = 0.2;
+        let r = look(red);
+        assert!(r[0] > 165 && r[1] < 145 && r[2] < 145, "only red: {r:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn moved_files_are_found_again() {
+        let dir = scratch("find");
+        let deep = dir.join("some/where/else");
+        std::fs::create_dir_all(&deep).unwrap();
+        let file = make(&deep, "Holiday.MP4", &["-f", "lavfi", "-i", "color=red:s=64x64:d=1", "-pix_fmt", "yuv420p"]);
+        make(&dir, "other.mp4", &["-f", "lavfi", "-i", "color=red:s=64x64:d=1", "-pix_fmt", "yuv420p"]);
+        let lost = |id, name: &str| Media { id, path: format!("Z:/gone/{name}").into(), ..probe(&file, 1).unwrap() };
+        let found = crate::ffmpeg::find(&dir, &[lost(5, "holiday.mp4"), lost(6, "never.mp4")]);
+        assert_eq!(found.iter().map(|m| (m.id, m.path.clone())).collect::<Vec<_>>(), [(5, file)]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

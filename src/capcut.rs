@@ -396,8 +396,10 @@ impl<'a> Builder<'a> {
         if !self.refs(s, "chromas").is_empty() {
             self.lost.insert("Green screen: set it up again in the Picture tab".into());
         }
-        if !self.refs(s, "color_curves").is_empty() && s["enable_color_curves"] != false {
-            self.lost.insert("Colour curves".into());
+        if s["enable_color_curves"] != false {
+            for m in self.refs(s, "color_curves") {
+                l.curves = ["luma", "red", "green", "blue"].map(|k| lifted(list(&m[k])));
+            }
         }
         for e in self.refs(s, "video_effects") {
             self.effect(c, e);
@@ -423,6 +425,26 @@ impl<'a> Builder<'a> {
             _ => _ = self.lost.insert(format!("Effect: {}", text(&e["name"]))),
         }
     }
+}
+
+/// How far a curve is above the straight line, at five places.
+fn lifted(points: &[Value]) -> [f32; 5] {
+    let at = |v: &Value| (num(&v["x"]), num(&v["y"]));
+    let mut line = vec![];
+    for w in points.windows(2) {
+        let (a, b, c, d) = (at(&w[0]["anchor"]), at(&w[0]["right_control"]), at(&w[1]["left_control"]), at(&w[1]["anchor"]));
+        for i in 0..=32 {
+            let (s, r) = (i as f64 / 32.0, 1.0 - i as f64 / 32.0);
+            let mix = |a: f64, b: f64, c: f64, d: f64| r * r * r * a + 3.0 * r * r * s * b + 3.0 * r * s * s * c + s * s * s * d;
+            line.push((mix(a.0, b.0, c.0, d.0), mix(a.1, b.1, c.1, d.1)));
+        }
+    }
+    let Some(last) = line.last().copied() else { return [0.0; 5] };
+    std::array::from_fn(|i| {
+        let x = i as f64 / 4.0;
+        let y = line.windows(2).find(|w| w[0].0 <= x && x <= w[1].0 && w[1].0 > w[0].0).map(|w| w[0].1 + (w[1].1 - w[0].1) * (x - w[0].0) / (w[1].0 - w[0].0));
+        (y.unwrap_or(if x < line[0].0 { line[0].1 } else { last.1 }) - x) as f32
+    })
 }
 
 fn place(c: &mut Clip, s: &Value) {
@@ -508,6 +530,17 @@ fn blend(name: &str) -> Option<Blend> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn curves_come_along() {
+        let p = |x: f64, y: f64| serde_json::json!({"x": x, "y": y});
+        let straight = serde_json::json!([{"anchor": p(0.0, 0.0), "right_control": p(0.33, 0.33)}, {"left_control": p(0.67, 0.67), "anchor": p(1.0, 1.0)}]);
+        assert!(lifted(list(&straight)).iter().all(|v| v.abs() < 1e-3));
+        let up = serde_json::json!([{"anchor": p(0.0, 0.2), "right_control": p(0.33, 0.47)}, {"left_control": p(0.67, 0.73), "anchor": p(1.0, 1.0)}]);
+        let up = lifted(list(&up));
+        assert!((up[0] - 0.2).abs() < 1e-3 && (up[2] - 0.1).abs() < 1e-2 && up[4].abs() < 1e-3, "{up:?}");
+        assert_eq!(lifted(&[]), [0.0; 5]);
+    }
 
     #[test]
     fn capcut_projects_open() {
