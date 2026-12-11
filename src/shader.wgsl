@@ -16,10 +16,13 @@ struct Layer {
     filt_a: vec4f,    // filter: contrast, saturation, temperature, tint
     filt_b: vec4f,    // filter: shadow colour, fade
     filt_c: vec4f,    // filter: highlight colour, amount
-    list: array<vec4f, 4>, // effects: kind (0 for none), amount, seconds. The first w is 1 when hsl has something in it, the second when the curves do
+    list: array<vec4f, 4>, // effects: kind (0 for none), amount, seconds. The first w is 1 when hsl has something in it, the second when the curves do, the fourth is how large the quad is when it smears
     hsl: array<vec4f, 8>,  // hue, saturation, brightness of one range of colours each
     curves: array<vec4f, 4>, // how far the curves for everything, red, green and blue are lifted at 0, 1/4, 1/2, 3/4
     ends: vec4f,           // and at 1
+    was: vec4f,            // motion blur: turns a place on the layer into its place there a moment ago
+    will: vec4f,           // and in a moment
+    off: vec4f,            // and what to add to each
 };
 @group(0) @binding(0) var<uniform> L: Layer;
 @group(1) @binding(0) var tex: texture_2d<f32>;
@@ -29,8 +32,8 @@ struct Layer {
 struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) screen: vec2f };
 
 @vertex fn vs(@builtin(vertex_index) i: u32) -> V {
-    let uv = vec2f(f32(i & 1u), f32(i >> 1u));
-    let q = uv - 0.5;
+    let q = (vec2f(f32(i & 1u), f32(i >> 1u)) - 0.5) * max(L.list[3].w, 1.0);
+    let uv = q + 0.5;
     let p = L.place.xy + L.axes.xy * q.x + L.axes.zw * q.y;
     var v: V;
     v.pos = vec4f(p, 0.0, 1.0);
@@ -396,9 +399,9 @@ fn graded(c: vec3f) -> vec3f {
     return mix(c, x, L.filt_c.w);
 }
 
-fn shade(v: V) -> vec4f {
-    var uv = v.uv;
-    var alpha = revealed(v.screen);
+// How much of the layer there is at `uv`.
+fn covered(uv: vec2f) -> f32 {
+    var alpha = 1.0;
     if uv.x < L.crop.x || uv.y < L.crop.y || uv.x > 1.0 - L.crop.z || uv.y > 1.0 - L.crop.w { alpha = 0.0; }
     if L.edge.z > 0.0 {
         // Distance to a rounded rectangle around what the crop leaves.
@@ -410,11 +413,35 @@ fn shade(v: V) -> vec4f {
         let dist = length(max(d, vec2f(0.0))) - r;
         alpha *= 1.0 - smoothstep(-0.0015, 0.0015, dist);
     }
-    alpha *= masked(uv);
-    if L.shape.x > 0.5 { uv.x = 1.0 - uv.x; }
-    if L.shape.y > 0.5 { uv.y = 1.0 - uv.y; }
-    let at = bent(uv);
-    let c = blurred(at);
+    return alpha * masked(uv);
+}
+fn flipped(uv: vec2f) -> vec2f { return mix(uv, 1.0 - uv, L.shape.xy); }
+fn seen(uv: vec2f) -> vec4f {
+    let alpha = covered(uv);
+    if alpha <= 0.0 { return vec4f(0.0); }
+    let c = blurred(bent(flipped(uv)));
+    return vec4f(c.rgb, c.a * alpha);
+}
+// Everything that passes over `uv` while the layer moves.
+fn smeared(uv: vec2f, px: vec2f) -> vec4f {
+    let q = uv - 0.5;
+    let a = L.was.xy * q.x + L.was.zw * q.y + L.off.xy + 0.5;
+    let b = L.will.xy * q.x + L.will.zw * q.y + L.off.zw + 0.5;
+    if distance(a, b) < 0.0005 { return seen(uv); }
+    var sum = vec4f(0.0);
+    let shift = noise(vec2u(px), 3u);
+    for (var i = 0; i < 24; i++) {
+        let c = seen(mix(a, b, (f32(i) + shift) / 24.0));
+        sum += vec4f(c.rgb * c.a, c.a);
+    }
+    return vec4f(sum.rgb / max(sum.a, 1e-4), sum.a / 24.0);
+}
+
+fn shade(v: V) -> vec4f {
+    var alpha = revealed(v.screen);
+    var c: vec4f;
+    if L.list[3].w > 0.0 { c = smeared(v.uv, v.pos.xy); } else { c = seen(v.uv); }
+    let at = bent(flipped(v.uv));
     var rgb = c.rgb;
     alpha *= c.a;
     if L.tone3.x > 0.0 {

@@ -208,6 +208,17 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
                         pct(ui, "Opacity", &mut c.opacity, 0.0..=100.0, 0.0..=100.0, 1.0);
                     });
                     fade(ui, &mut c);
+                    if !adjust {
+                        section(ui, "Motion blur", c.motion_blur > 0.0, |ui| {
+                            let mut on = c.motion_blur > 0.0;
+                            if ui.checkbox(&mut on, "Blur it as it moves").on_hover_text("For keyframes, animations and transitions").changed() {
+                                c.motion_blur = if on { 0.5 } else { 0.0 };
+                            }
+                            if on {
+                                slider(ui, "Strength", &mut c.motion_blur, 0.05..=2.0);
+                            }
+                        });
+                    }
                     if media.as_ref().is_some_and(|m| m.kind == MediaKind::Video) {
                         section(ui, "Stabilize", false, |ui| {
                             if ui.button("Stabilize").on_hover_text("Makes a copy with the camera shake taken out").clicked() {

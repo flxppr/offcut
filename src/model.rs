@@ -633,6 +633,9 @@ pub struct Clip {
     /// Beat marks, in file seconds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub beats: Vec<f64>,
+    /// How far it smears along the way it moves, in frames either way.
+    #[serde(default)]
+    pub motion_blur: f32,
     /// Clips with the same number are selected and moved together. 0 is for none.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub group: u64,
@@ -669,6 +672,7 @@ impl Clip {
             pitch: 0.0,
             denoise: false,
             beats: vec![],
+            motion_blur: 0.0,
             group: 0,
         }
     }
@@ -811,7 +815,7 @@ impl Clip {
     pub fn dress_like(&mut self, other: &Clip) {
         self.look = other.look.clone();
         self.look_keys = other.look_keys.clone();
-        (self.enter, self.leave, self.cycle) = (other.enter, other.leave, other.cycle);
+        (self.enter, self.leave, self.cycle, self.motion_blur) = (other.enter, other.leave, other.cycle, other.motion_blur);
         for (to, from) in self.anims_mut().into_iter().zip(other.clone().anims_mut()).skip(1) {
             *to = from.clone();
         }

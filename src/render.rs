@@ -10,7 +10,7 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Not OpenGL: only having its driver loaded made about one exit in thirty crash.
 pub const BACKENDS: wgpu::Backends = wgpu::Backends::PRIMARY;
 /// How many numbers the shader gets for each layer.
-const UNIFORMS: usize = 132;
+const UNIFORMS: usize = 144;
 /// How far apart they are kept for neighbouring layers. Graphics cards want a multiple of 256.
 const STRIDE: u64 = 768;
 /// How long before a cut the next clip starts loading.
@@ -209,6 +209,11 @@ impl Compositor {
             numbers.resize(at + STRIDE as usize, 0);
             at as u32
         };
+        // Where things that smear were a moment ago, and will be in a moment.
+        let around = |c: &Cell, l: &Layer| {
+            let by = l.clip.motion_blur as f64 / c.p.fps as f64;
+            [-by, by].map(|by| c.p.layers(c.t + 1e-6 + by).into_iter().find(|x| x.clip.id == l.clip.id).map_or((l.x, l.y, l.scale, l.stretch, l.rotation), |x| (x.x, x.y, x.scale, x.stretch, x.rotation)))
+        };
         let mut quads = vec![];
         // A blurred copy of the picture at the back, made tiny first so that it blurs well.
         let mut tiny = None;
@@ -239,8 +244,15 @@ impl Compositor {
                 quads.push(Quad { at, cell: *i, blend: Blend::Normal, of: Of::Behind });
             } else if let Some((slot, pic)) = self.slots.get(&l.clip.id).and_then(|s| Some((s, s.pic.as_ref()?))) {
                 let size = layer_size(l, c.p.media_of(l.clip), slot.size().unwrap(), cw, ch);
-                let at = add(uniforms(l, &l.look, size, pic.uv.is_some(), cw, ch, c.t));
-                quads.push(Quad { at, cell: *i, blend: l.look.blend, of: Of::Clip(l.clip.id) });
+                let mut n = uniforms(l, &l.look, size, pic.uv.is_some(), cw, ch, c.t);
+                if l.clip.motion_blur > 0.0 {
+                    let poses = around(c, l).map(|(x, y, scale, stretch, rotation)| {
+                        let l = Layer { x, y, scale, stretch, rotation, ..l.clone() };
+                        pose(&l, layer_size(&l, c.p.media_of(l.clip), slot.size().unwrap(), cw, ch), cw, ch)
+                    });
+                    smear(&mut n, pose(l, size, cw, ch), poses);
+                }
+                quads.push(Quad { at: add(n), cell: *i, blend: l.look.blend, of: Of::Clip(l.clip.id) });
             }
         }
         if quads.iter().any(|q| matches!(q.of, Of::Behind)) && self.behind.as_ref().is_none_or(|b| b.w != w || b.h != h) {
@@ -539,6 +551,38 @@ pub fn layer_size(l: &Layer, media: Option<&Media>, pic: (f64, f64), w: f64, h: 
         (Source::Text(_), _) => (pic.0 * l.scale, pic.1 * l.scale),
         _ => (w * l.scale, h * l.scale),
     }
+}
+
+/// Where a layer is, in pixels from the middle: how its sides lie, as two columns, and its middle.
+type Pose = ([f64; 4], [f64; 2]);
+fn pose(l: &Layer, size: (f64, f64), cw: f64, ch: f64) -> Pose {
+    let (sin, cos) = l.rotation.to_radians().sin_cos();
+    let (w, h) = (size.0 * l.stretch, size.1);
+    ([w * cos, w * sin, -h * sin, h * cos], [l.x * cw, l.y * ch])
+}
+
+/// Tells the shader where each spot of a layer was and will be, so that it can draw everything in between.
+fn smear(out: &mut [f32; UNIFORMS], now: Pose, around: [Pose; 2]) {
+    let solve = |[a, b, c, d]: [f64; 4], (x, y): (f64, f64)| {
+        let k = a * d - b * c;
+        let k = if k.abs() < 1e-9 { 1e-9 } else { k };
+        ((d * x - c * y) / k, (a * y - b * x) / k)
+    };
+    let mut most = 0.5f64;
+    for (i, then) in around.into_iter().enumerate() {
+        let one = solve(then.0, (now.0[0], now.0[1]));
+        let two = solve(then.0, (now.0[2], now.0[3]));
+        let off = solve(then.0, (now.1[0] - then.1[0], now.1[1] - then.1[1]));
+        out[132 + i * 4..136 + i * 4].copy_from_slice(&[one.0 as f32, one.1 as f32, two.0 as f32, two.1 as f32]);
+        out[140 + i * 2..142 + i * 2].copy_from_slice(&[off.0 as f32, off.1 as f32]);
+        // The quad has to reach wherever the layer was.
+        for (x, y) in [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
+            let at = |k: usize| then.0[k] * x + then.0[k + 2] * y + then.1[k] - now.1[k];
+            let q = solve(now.0, (at(0), at(1)));
+            most = most.max(q.0.abs()).max(q.1.abs());
+        }
+    }
+    out[79] = (most * 2.0).min(4.0) as f32;
 }
 
 /// `size` is the layer's size in pixels on a `cw` x `ch` canvas.

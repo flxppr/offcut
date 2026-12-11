@@ -315,6 +315,28 @@ mod tests {
     }
 
     #[test]
+    fn motion_blur_smears_what_moves() {
+        let dir = scratch("smear");
+        let mut p = Project { width: 640, height: 360, ..Default::default() };
+        let mut c = Clip::new(1, Source::Fill(Fill { top: [255; 4], bottom: [255; 4], aspect: Some(1.0) }), 0.0, 2.0);
+        // A square 144 pixels wide that goes 64 pixels a frame, and is in the middle after a second.
+        c.x.keys = vec![Key { t: 0.0, v: -3.0, ease: Ease::Linear }, Key { t: 2.0, v: 3.0, ease: Ease::Linear }];
+        p.tracks[0].insert(c);
+        let mut comp = Compositor::headless().unwrap();
+        let mut look = |p: &Project, name: &str| {
+            let out = dir.join(name);
+            still(p, 1.0, &out, &mut comp).unwrap();
+            [320, 320 - 72 - 20, 320 - 72 + 20, 320 - 72 - 90].map(|x| pixel(&out, 0.0, x, 180)[0])
+        };
+        let sharp = look(&p, "sharp.png");
+        assert!(sharp[0] > 240 && sharp[1] < 15 && sharp[2] > 240 && sharp[3] < 15, "{sharp:?}");
+        p.tracks[0].clips[0].motion_blur = 1.0;
+        let soft = look(&p, "soft.png");
+        assert!(soft[0] > 200 && (30..120).contains(&soft[1]) && (130..230).contains(&soft[2]) && soft[3] < 15, "{soft:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn speed_curves_keep_picture_and_sound_together() {
         let dir = scratch("speed");
         let mut p = Project { width: 320, height: 180, ..Default::default() };
