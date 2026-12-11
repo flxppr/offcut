@@ -740,6 +740,22 @@ impl Clip {
         let looks = self.look_keys.iter().map(|k| (k.t, k.ease));
         all.into_iter().flat_map(|a| &a.keys).map(|k| (k.t, k.ease)).chain(looks).find(|k| (k.0 - t).abs() < tol).map(|k| k.1)
     }
+    /// Takes over the keyframe another clip has at `from`, and puts it at `to`. Speed stays, or the clip would change length.
+    pub fn paste_key(&mut self, other: &Clip, from: f64, to: f64, tol: f64) {
+        for (a, b) in self.anims_mut().into_iter().zip(other.clone().anims_mut()).skip(1) {
+            if let Some(i) = b.key_near(from, tol) {
+                a.put_key(to, b.keys[i].v, tol);
+                let new = a.key_near(to, tol).unwrap();
+                a.keys[new].ease = b.keys[i].ease;
+            }
+        }
+        if let Some(k) = other.look_keys.iter().find(|k| (k.t - from).abs() < tol) {
+            self.look_keys.iter_mut().for_each(|old| old.look = old.look.remade(&k.look));
+            self.put_look_key(to, k.look.clone(), tol);
+            self.look_keys.iter_mut().filter(|k| (k.t - to).abs() < tol).for_each(|new| new.ease = k.ease);
+            self.look = k.look.clone();
+        }
+    }
     /// Moves every keyframe at `from` to `to`.
     pub fn move_keys(&mut self, from: f64, to: f64, tol: f64) {
         for a in self.anims_mut() {
@@ -1473,6 +1489,23 @@ mod tests {
         p.clip_mut(r).unwrap().src_in = 6.0;
         p.set_transition(r, t(0.5));
         assert_eq!(p.clip(r).unwrap().start, 3.0);
+    }
+
+    #[test]
+    fn keyframes_can_be_copied() {
+        let mut p = project();
+        let c = p.clip_mut(2).unwrap();
+        c.x.put_key(1.0, 0.3, 1e-3);
+        c.set_ease(1.0, Ease::Bounce, 1e-3);
+        c.speed.put_key(1.0, 2.0, 1e-3);
+        c.put_look_key(1.0, Look { blur: 0.5, ..Default::default() }, 1e-3);
+        let from = c.clone();
+        let mut to = Clip::new(9, Source::Media(1), 0.0, 4.0);
+        to.put_look_key(0.0, Look::default(), 1e-3);
+        to.paste_key(&from, 1.0, 2.0, 1e-3);
+        assert_eq!((to.x.at(2.0), to.ease_at(2.0, 1e-3)), (0.3, Some(Ease::Bounce)));
+        assert_eq!((to.look_at(0.0).blur, to.look_at(2.0).blur), (0.0, 0.5));
+        assert!(to.speed.keys.is_empty() && to.y.keys.is_empty());
     }
 
     #[test]

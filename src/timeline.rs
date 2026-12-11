@@ -270,6 +270,9 @@ fn menu(app: &mut App, ui: &mut egui::Ui, id: u64, key: Option<f64>) {
             }
         }
         ui.separator();
+        if ui.button("Copy keyframe").clicked() {
+            app.key = Some((c.clone(), t));
+        }
         if ui.button("Remove keyframe").clicked() {
             c.remove_keys(t, tol);
         }
@@ -301,6 +304,9 @@ fn menu(app: &mut App, ui: &mut egui::Ui, id: u64, key: Option<f64>) {
                 ui.close();
             }
         });
+    }
+    if ui.add_enabled(app.key.is_some(), egui::Button::new("Paste keyframe at the playhead")).clicked() {
+        app.paste_key(id);
     }
     if ui.button("Copy look").clicked() {
         app.style = Some(copy);

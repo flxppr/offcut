@@ -100,6 +100,8 @@ pub struct App {
     pub selection: Vec<u64>,
     /// The clip whose look was copied.
     pub style: Option<Clip>,
+    /// A copied keyframe: the clip it is on, and when.
+    pub key: Option<(Clip, f64)>,
     pub view: timeline::View,
     preview_height: u32,
     comp: Compositor,
@@ -167,6 +169,7 @@ impl App {
             player: Player::new(),
             selection: vec![],
             style: None,
+            key: None,
             view: Default::default(),
             preview_height: 540,
             comp: Compositor::new(gpu.device.clone(), gpu.queue.clone()),
@@ -390,6 +393,15 @@ impl App {
             {
                 c.dress_like(&from);
             }
+        }
+    }
+    /// Puts the copied keyframe on a clip, where the playhead is.
+    pub fn paste_key(&mut self, id: u64) {
+        let (t, tol) = (self.playhead, self.project.frame() / 2.0);
+        let Some((from, at)) = self.key.clone() else { return };
+        match self.project.clip_mut(id).filter(|c| c.start <= t + 1e-6 && c.end() >= t - 1e-6) {
+            Some(c) => c.paste_key(&from, at, t - c.start, tol),
+            None => self.say("Put the playhead on this clip first."),
         }
     }
     /// Makes a clip move along with what is behind it.

@@ -11,7 +11,7 @@ A small, fast video editor in Rust. One 11 MB program, no account, no cloud, no 
 - **Effects:** 33 of them, from glitch and VHS to light leaks and kaleidoscope, up to four on a clip
 - **Filters:** 24 looks, sliders for everything from exposure to hue, curves, and one colour at a time
 - **Transitions:** 24, from the button on every cut, between two videos or two halves of one; drag their end to make them longer
-- **Keyframes:** press K, move the playhead, change something; for place, size, sound, speed, effects, filters, colours, crop and masks. Drag the diamonds to retime them, right-click them for bounce and spring, or draw the curve yourself
+- **Keyframes:** press K, move the playhead, change something; for place, size, sound, speed, effects, filters, colours, crop and masks. Drag the diamonds to retime them, right-click them to copy them or for bounce and spring, or draw the curve yourself
 - **Animation:** ways in, ways out and loops for anything on screen
 - **Text:** 18 styles with glow, outline, shading and boxes, any installed font, typewriter, SRT captions
 - **Stickers:** emoji in colour, shapes and backgrounds
