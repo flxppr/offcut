@@ -507,4 +507,34 @@ mod tests {
         assert!(r[2] > 200 && r[0] < 40 && r[1] < 40, "blue stayed: {r:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn things_can_be_followed() {
+        let dir = scratch("follow");
+        // A patterned square that goes right and down over a plain background.
+        let filter = "color=gray:s=640x360:r=30:d=3[b];smptebars=s=64x64:r=30:d=3[s];[b][s]overlay=x='100+100*t':y='60+50*t'";
+        let file = make(&dir, "moving.mp4", &["-filter_complex", filter, "-pix_fmt", "yuv420p"]);
+        let mut p = Project { width: 640, height: 360, ..Default::default() };
+        p.media = vec![probe(&file, 1).unwrap()];
+        p.tracks[0].insert(Clip::new(2, Source::Media(1), 0.0, 3.0));
+        let mut c = Clip::new(3, Source::Sticker("x".into()), 0.5, 2.5);
+        // Where the square is after a second.
+        (c.x.base, c.y.base) = (232.0 / 640.0 - 0.5, 142.0 / 360.0 - 0.5);
+        p.tracks[1].insert(c);
+        let path = crate::track::follow(&p, 3, 1.0, &mut Compositor::headless().unwrap()).unwrap();
+        assert!(path.lost.is_none());
+        let end = path.points.last().unwrap();
+        let (x, y) = (232.0 + 100.0 * (end.0 - 1.0), 142.0 + 50.0 * (end.0 - 1.0));
+        assert!((end.1 - (x / 640.0 - 0.5)).abs() < 0.01 && (end.2 - (y / 360.0 - 0.5)).abs() < 0.015, "{end:?}, not {x} {y}");
+        let local: Vec<_> = path.points.iter().map(|p| (p.0 - 0.5, p.1, p.2)).collect();
+        let short = crate::track::simpler(&local, 0.0015);
+        assert!(short.len() < 12, "a straight line needs few keyframes, not {}", short.len());
+        let c = p.clip_mut(3).unwrap();
+        c.go_along(&short);
+        assert!((c.x.at(1.5) - (332.0 / 640.0 - 0.5)).abs() < 0.01, "{}", c.x.at(1.5));
+        // Nothing to hold on to on the plain part.
+        (c.x, c.y) = (Anim::new(0.4), Anim::new(0.4));
+        assert!(crate::track::follow(&p, 3, 1.0, &mut Compositor::headless().unwrap()).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

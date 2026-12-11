@@ -72,6 +72,7 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
     let t = (app.playhead - c.start).clamp(0.0, c.dur);
     let frame = app.project.frame();
     let mut find_beats = false;
+    let mut follow = false;
     let mut bake = None;
     let crossing = c.transition;
     // Everything below changes the look as it is at this moment.
@@ -143,6 +144,9 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
                         ui.toggle_value(&mut c.look.flip_h, "Flip sideways");
                         ui.toggle_value(&mut c.look.flip_v, "Flip over");
                     });
+                    if ti > 0 {
+                        follow = ui.button("Follow what is behind it").on_hover_text("Put it on something in the video first. It then moves along with that, from the playhead on.").clicked();
+                    }
                     row(ui, "Blend", |ui| {
                         egui::ComboBox::from_id_salt("blend").selected_text(format!("{:?}", c.look.blend)).show_ui(ui, |ui| {
                             for b in Blend::ALL {
@@ -295,6 +299,9 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
     }
     if let Some(what) = bake {
         app.bake(id, what);
+    }
+    if follow {
+        app.follow(id);
     }
     if find_beats {
         app.find_beats(id);

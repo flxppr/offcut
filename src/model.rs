@@ -733,6 +733,17 @@ impl Clip {
         self.anims_mut().into_iter().skip(1).flat_map(|a| &mut a.keys).for_each(|key| key.t *= k);
         self.look_keys.iter_mut().for_each(|key| key.t *= k);
     }
+    /// Goes along a path of (second in the clip, x, y), from where it is when the path starts.
+    pub fn go_along(&mut self, path: &[(f64, f64, f64)]) {
+        let (Some(first), Some(last)) = (path.first(), path.last()) else { return };
+        for (a, at) in [(&mut self.x, 1), (&mut self.y, 2)] {
+            let pick = |p: &(f64, f64, f64)| if at == 1 { p.1 } else { p.2 };
+            let from = a.at(first.0);
+            a.keys.retain(|k| k.t < first.0 - 1e-6 || k.t > last.0 + 1e-6);
+            let i = a.keys.partition_point(|k| k.t < first.0);
+            a.keys.splice(i..i, path.iter().map(|p| Key { t: p.0, v: from + pick(p) - pick(first), ease: Ease::Linear }));
+        }
+    }
     /// Stops moving, and stays as it is at `t`.
     pub fn settle_at(&mut self, t: f64) {
         self.look = self.look_at(t);

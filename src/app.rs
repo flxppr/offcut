@@ -10,7 +10,7 @@ use crate::model::*;
 use crate::presets;
 use crate::render::{Compositor, layer_size};
 use crate::sounds::{self, Recorder};
-use crate::{inspector, text, timeline};
+use crate::{inspector, text, timeline, track};
 use eframe::egui::{self, Align2, Color32, FontId, Key as K, Modifiers, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -41,6 +41,8 @@ enum Msg {
     Baked(u64, u64, f64, Result<Media, String>),
     /// A frozen picture, for this clip at this second of the timeline.
     Frozen(u64, f64, Result<Media, String>),
+    /// Where what is behind this clip went. The clip started at this second.
+    Followed(u64, f64, Result<track::Path, String>),
     Encoders(Vec<(&'static str, &'static str)>),
     Exported(Result<PathBuf, String>),
     Trouble(String),
@@ -306,6 +308,18 @@ impl App {
             self.jobs.send(Job::Bake(clip, m.clone(), c.src_in, c.speed.travelled(c.dur), what)).ok();
             self.say(if what == Bake::Reverse { "Reversing…" } else { "Stabilizing…" });
         }
+    }
+    /// Makes a clip move along with what is behind it.
+    pub fn follow(&mut self, id: u64) {
+        let Some(c) = self.project.clip(id) else { return };
+        let (start, from) = (c.start, self.project.snap(self.playhead).clamp(c.start, c.end() - self.project.frame()));
+        self.busy += 1;
+        self.say("Following what is behind it…");
+        let (p, tx, device, queue) = (self.project.clone(), self.tx.clone(), self.gpu.device.clone(), self.gpu.queue.clone());
+        std::thread::spawn(move || {
+            let path = track::follow(&p, id, from, &mut Compositor::new(device, queue));
+            tx.send(Msg::Followed(id, start, path)).ok();
+        });
     }
     /// Puts the lines of a caption file on a track of their own.
     pub fn import_captions(&mut self, file: &Path) {
@@ -729,6 +743,26 @@ impl App {
                         Ok(m) => self.hold(clip, t, m),
                         Err(e) => self.say(format!("Could not freeze it: {e}")),
                     }
+                }
+                Msg::Followed(id, start, r) => {
+                    self.busy -= 1;
+                    let path = match r {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.say(e);
+                            continue;
+                        }
+                    };
+                    let Some(c) = self.project.clip_mut(id).filter(|c| c.start == start) else {
+                        self.say("The clip moved while that was running, so it was left alone.");
+                        continue;
+                    };
+                    let points: Vec<_> = path.points.iter().map(|p| (p.0 - start, p.1, p.2)).collect();
+                    c.go_along(&track::simpler(&points, 0.0015));
+                    self.say(match path.lost {
+                        Some(t) => format!("Followed it up to {}, where it got lost.", clock(t, self.project.fps)),
+                        None => "Done. It follows along now.".into(),
+                    });
                 }
                 Msg::Encoders(e) if e.is_empty() => {}
                 Msg::Encoders(e) => self.encoders = e,

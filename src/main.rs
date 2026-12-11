@@ -16,6 +16,7 @@ mod robot;
 mod sounds;
 mod text;
 mod timeline;
+mod track;
 
 use eframe::egui;
 
