@@ -537,4 +537,16 @@ mod tests {
         assert!(crate::track::follow(&p, 3, 1.0, &mut Compositor::headless().unwrap()).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn slow_motion_can_be_smoothed() {
+        let dir = scratch("smooth");
+        let file = make(&dir, "ten.mp4", &["-f", "lavfi", "-i", "testsrc2=s=160x90:r=10:d=1", "-pix_fmt", "yuv420p"]);
+        let m = probe(&file, 1).unwrap();
+        let out = crate::bake::run(&m, 0.0, 1.0, crate::bake::Bake::Smooth(40), &dir).unwrap();
+        let count = std::process::Command::new("ffprobe").args(["-v", "error", "-count_frames", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"]).arg(&out).output().unwrap();
+        let n: u32 = String::from_utf8_lossy(&count.stdout).trim().parse().unwrap();
+        assert!(n > 30, "only {n} pictures in a second");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

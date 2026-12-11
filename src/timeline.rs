@@ -279,6 +279,9 @@ fn menu(app: &mut App, ui: &mut egui::Ui, id: u64, key: Option<f64>) {
     if ui.button("Split at the playhead").clicked() {
         app.split();
     }
+    if ui.button("Cut on the beats").clicked() {
+        app.cut_on_beats(id);
+    }
     if ui.add_enabled(crossing, egui::Button::new("Remove transition")).clicked() {
         app.project.set_transition(id, None);
     }
