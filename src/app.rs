@@ -98,6 +98,10 @@ enum Grip {
     Size(u64, f64, f32),
     /// By the handle that turns it: its turn, and where around the middle the pointer was.
     Turn(u64, f64, f32),
+    /// The same three for its mask.
+    MaskMove(u64, Mask),
+    MaskSize(u64, Mask, f32),
+    MaskTurn(u64, Mask, f32),
 }
 
 /// What can be opened from the start screen.
@@ -1755,8 +1759,30 @@ impl App {
             if stage.shrink(6.0).contains(at(22.0)) { at(22.0) } else { at(-22.0) }
         };
         let picked = boxes.iter().find(|b| self.selection.first() == Some(&b.0) && !self.locked(b.0)).copied();
+        // While its mask is being worked on, that is what moves.
+        let masking = self.side == inspector::Side::Picture;
+        let shape = picked.and_then(|b| {
+            let c = self.project.clip(b.0)?;
+            let page = if self.project.media_of(c).is_some() { 2 } else { 1 };
+            let m = c.look_at(t - c.start).mask.filter(|_| masking && self.pages[0] >= page)?;
+            let at = b.1 + egui::emath::Rot2::from_angle(b.3) * vec2(m.x * b.2.x, m.y * b.2.y);
+            let (w, h) = match m.shape {
+                MaskShape::Half => (1.0, 0.0),
+                MaskShape::Strip => (1.0, m.h),
+                _ => (m.w, m.h),
+            };
+            Some(((b.0, at, vec2(w * b.2.x, h * b.2.y), b.3 + m.turn.to_radians()), m))
+        });
         let grab = |pos: egui::Pos2| {
             let b = picked?;
+            if let Some((b, m)) = shape {
+                let d = pos - b.1;
+                return Some(match () {
+                    _ if knob(&b).distance(pos) <= 10.0 => Grip::MaskTurn(b.0, m, d.angle()),
+                    _ if corners(&b).iter().any(|at| at.distance(pos) <= 9.0) => Grip::MaskSize(b.0, m, d.length().max(1.0)),
+                    _ => Grip::MaskMove(b.0, m),
+                });
+            }
             let c = self.project.clip(b.0)?;
             let (l, d) = (t - c.start, pos - b.1);
             if corners(&b).iter().any(|at| at.distance(pos) <= 9.0) {
@@ -1765,9 +1791,9 @@ impl App {
             (knob(&b).distance(pos) <= 10.0).then(|| Grip::Turn(b.0, c.rotation.at(l), d.angle()))
         };
         match r.hover_pos().filter(|_| !r.dragged()).and_then(grab) {
-            Some(Grip::Turn(..)) => ui.ctx().set_cursor_icon(egui::CursorIcon::Grab),
-            Some(_) => ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe),
-            None => {}
+            Some(Grip::Turn(..) | Grip::MaskTurn(..)) => ui.ctx().set_cursor_icon(egui::CursorIcon::Grab),
+            Some(Grip::Size(..) | Grip::MaskSize(..)) => ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe),
+            _ => {}
         }
         if r.drag_started()
             && let Some(pos) = ui.input(|i| i.pointer.press_origin())
@@ -1791,13 +1817,24 @@ impl App {
         let (mut line_x, mut line_y) = (None, None);
         if r.dragged()
             && let Some(grip) = self.preview_drag
-            && let Grip::Move(id, ..) | Grip::Size(id, ..) | Grip::Turn(id, ..) = grip
+            && let Grip::Move(id, ..) | Grip::Size(id, ..) | Grip::Turn(id, ..) | Grip::MaskMove(id, ..) | Grip::MaskSize(id, ..) | Grip::MaskTurn(id, ..) = grip
             && let Some(b) = boxes.iter().find(|b| b.0 == id)
             && let Some(pos) = r.interact_pointer_pos()
             && let Some(c) = self.project.clip_mut(id)
         {
             let l = t - c.start;
+            let remask = |c: &mut Clip, m: Mask| c.set_look(l, Look { mask: Some(m), ..c.look_at(l) }, tol);
+            let middle = shape.map_or(b.1, |s| s.0.1);
             match grip {
+                Grip::MaskMove(_, m) => {
+                    let d = egui::emath::Rot2::from_angle(-b.3) * r.total_drag_delta().unwrap_or_default();
+                    remask(c, Mask { x: (m.x + d.x / b.2.x).clamp(-1.0, 1.0), y: (m.y + d.y / b.2.y).clamp(-1.0, 1.0), ..m });
+                }
+                Grip::MaskSize(_, m, far) => {
+                    let k = (pos - middle).length() / far;
+                    remask(c, Mask { w: (m.w * k).clamp(0.01, 3.0), h: (m.h * k).clamp(0.01, 3.0), ..m });
+                }
+                Grip::MaskTurn(_, m, angle) => remask(c, Mask { turn: m.turn + ((pos - middle).angle() - angle).to_degrees(), ..m }),
                 Grip::Move(_, x, y) => {
                     let d = r.total_drag_delta().unwrap_or_default();
                     // The middle and the edges.
@@ -1835,7 +1872,10 @@ impl App {
         for b in boxes.iter().filter(|b| self.selection.contains(&b.0)) {
             p.add(egui::Shape::closed_line(corners(b).to_vec(), Stroke::new(1.5, ACCENT)));
         }
-        if let Some(b) = picked.filter(|_| !self.playing) {
+        if let Some((b, _)) = shape {
+            p.add(egui::Shape::closed_line(corners(&b).to_vec(), Stroke::new(1.5, Color32::WHITE)));
+        }
+        if let Some(b) = shape.map(|s| s.0).or(picked).filter(|_| !self.playing) {
             for at in corners(&b) {
                 p.circle(at, 4.5, Color32::WHITE, Stroke::new(1.0, Color32::from_black_alpha(160)));
             }
