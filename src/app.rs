@@ -20,8 +20,13 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-pub const ACCENT: Color32 = Color32::from_rgb(0xF2, 0x8C, 0x38);
-pub const THUMB: (u32, u32) = (96, 54);
+pub const ACCENT: Color32 = Color32::from_rgb(0, 193, 205);
+/// Behind the panels, the panels, and what is raised on them.
+pub const BACK: Color32 = Color32::from_rgb(13, 13, 15);
+pub const PANEL: Color32 = Color32::from_rgb(27, 27, 30);
+pub const RAISED: Color32 = Color32::from_rgb(44, 44, 49);
+pub const DIM: Color32 = Color32::from_rgb(150, 150, 156);
+pub const THUMB: (u32, u32) = (160, 90);
 pub const WHOLE: Rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
 
 /// What the background work found out about a file, for drawing it.
@@ -77,10 +82,18 @@ struct ExportForm {
 #[derive(Clone)]
 enum Then {
     New,
+    Home,
     Open(Option<PathBuf>),
     /// A CapCut project.
     Bring(PathBuf),
     Quit,
+}
+
+/// What can be opened from the start screen.
+struct Home {
+    recent: Vec<PathBuf>,
+    /// From CapCut: name, file and cover.
+    capcut: Vec<(String, PathBuf, PathBuf)>,
 }
 
 pub struct App {
@@ -111,7 +124,10 @@ pub struct App {
     preview_drag: Option<(u64, f64, f64)>,
 
     pub tab: Tab,
-    pub shapes: bool,
+    /// Which group on the tab is open.
+    pub group: usize,
+    /// Which page is open on the right: of the picture, the speed and the look.
+    pub pages: [usize; 3],
     pub side: inspector::Side,
     /// Tiles for the library, and for the animations on the right.
     pub gallery: Option<Gallery>,
@@ -134,6 +150,11 @@ pub struct App {
     /// What a CapCut project had that could not be brought over.
     left_out: Vec<String>,
     quitting: bool,
+    /// The start screen, while it is open.
+    home: Option<Home>,
+    canvas: bool,
+    shortcuts: bool,
+    full: bool,
     note: Option<(String, Instant)>,
     /// Shown until it is fixed.
     alarm: Option<String>,
@@ -176,7 +197,8 @@ impl App {
             gallery: Some(Gallery::new(gpu.clone())),
             moves: Some(Gallery::new(gpu.clone())),
             tab: Tab::Media,
-            shapes: false,
+            group: 0,
+            pages: [0; 3],
             side: inspector::Side::Picture,
             shown_moves: 0,
             recorder: None,
@@ -195,6 +217,10 @@ impl App {
             asking: None,
             left_out: vec![],
             quitting: false,
+            home: None,
+            canvas: false,
+            shortcuts: false,
+            full: false,
             note: None,
             alarm: ffmpeg::missing(),
         };
@@ -206,6 +232,8 @@ impl App {
             app.adopt(p, None);
             app.on_disk = Project::default();
             app.say("Brought back the work that was not saved last time.");
+        } else {
+            app.go_home(&cc.egui_ctx);
         }
         app
     }
@@ -217,6 +245,7 @@ impl App {
     // ---- files ----
 
     fn adopt(&mut self, p: Project, path: Option<PathBuf>) {
+        self.home = None;
         self.player.stop();
         self.playing = false;
         self.comp.reset();
@@ -237,12 +266,29 @@ impl App {
             Ok(p) => {
                 let lost = p.media.iter().filter(|m| !m.path.exists()).count();
                 self.adopt(p, Some(path.to_owned()));
+                remember(path);
                 if lost > 0 {
-                    self.say(format!("Files missing: {lost}. Right-click them in the media list to find them."));
+                    self.say(format!("Files missing: {lost}. Use Find missing files under Media."));
                 }
             }
             Err(e) => self.say(format!("Could not open {}: {e}", path.display())),
         }
+    }
+    fn go_home(&mut self, ctx: &egui::Context) {
+        let recent = recent().into_iter().filter(|p| p.exists()).collect();
+        let cover = |(name, file): (String, PathBuf)| {
+            let cover = file.with_file_name("draft_cover.jpg");
+            (name, file, cover)
+        };
+        let capcut: Vec<_> = capcut::projects().into_iter().map(cover).collect();
+        let covers: Vec<PathBuf> = capcut.iter().map(|c| c.2.clone()).filter(|c| c.exists() && !self.sketches.contains_key(c)).collect();
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            for path in covers {
+                examine(Media { id: 0, path, kind: MediaKind::Image, duration: 0.0, width: 0, height: 0, has_audio: false, assume_bt709: false, alpha: false }, tx.clone(), ctx.clone());
+            }
+        });
+        self.home = Some(Home { recent, capcut });
     }
     /// Opens a CapCut project. Looking at all its files takes a moment.
     fn bring(&mut self, file: PathBuf, ctx: &egui::Context) {
@@ -281,6 +327,7 @@ impl App {
         match self.project.save(&path) {
             Ok(()) => {
                 self.on_disk = self.project.clone();
+                remember(&path);
                 self.path = Some(path);
                 forget_autosave();
                 self.say("Saved");
@@ -308,6 +355,11 @@ impl App {
                 forget_autosave();
                 self.adopt(Project::default(), None);
             }
+            Then::Home => {
+                forget_autosave();
+                self.adopt(Project::default(), None);
+                self.go_home(ctx);
+            }
             Then::Open(path) => {
                 if let Some(p) = path.or_else(|| rfd::FileDialog::new().add_filter("Offcut project", &["offcut"]).pick_file()) {
                     forget_autosave();
@@ -327,6 +379,7 @@ impl App {
 
     /// Adds files to the project, and to the timeline when there is a place for them.
     fn import(&mut self, files: Vec<PathBuf>, at: Option<f64>) {
+        self.home = None;
         self.drop_at = at.unwrap_or(0.0);
         for f in files {
             if f.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt")) {
@@ -380,7 +433,7 @@ impl App {
     }
     pub fn cut_on_beats(&mut self, id: u64) {
         match self.project.cut_on_beats(id) {
-            0 | 1 => self.say("There are no beats to cut on. Select the music and use Mark beats, in its Sound tab."),
+            0 | 1 => self.say("There are no beats to cut on. Select the music and use Auto beat, under Basic."),
             n => self.say(format!("Cut into {n} pieces.")),
         }
     }
@@ -462,6 +515,13 @@ impl App {
         // Whole frames only, or neighbours would not line up.
         let dur = (dur * self.project.fps as f64).floor().max(1.0) * self.project.frame();
         let clip = Clip::new(self.project.new_id(), Source::Media(id), t, dur);
+        // On the main track, others make room.
+        if m.kind != MediaKind::Audio && self.project.is_magnetic(track.unwrap_or(0)) {
+            let id = clip.id;
+            self.project.slip_in(clip, t);
+            self.selection = vec![id];
+            return self.project.clip(id).unwrap().end();
+        }
         let end = clip.end();
         self.place(clip, if m.kind == MediaKind::Audio { TrackKind::Audio } else { TrackKind::Video }, track);
         end
@@ -471,7 +531,7 @@ impl App {
         let clip = Clip::new(self.project.new_id(), what, self.project.snap(t), dur);
         let id = clip.id;
         // In front of everything else on screen.
-        let top = self.project.tracks.iter().rposition(|t| t.kind == TrackKind::Video && !t.clips.is_empty()).unwrap_or(0);
+        let top = self.project.tracks.iter().rposition(|t| t.kind == TrackKind::Video && !t.clips.is_empty()).unwrap_or(0).max(1);
         let fits = |t: &Track| t.kind == TrackKind::Video && !t.locked && t.is_free(clip.start, clip.end(), None);
         let at = (top..self.project.tracks.len()).find(|&i| fits(&self.project.tracks[i])).unwrap_or_else(|| {
             self.project.tracks.push(Track::new(TrackKind::Video));
@@ -525,7 +585,7 @@ impl App {
                     match list.iter().position(|e| e.kind == *kind) {
                         Some(i) if !adding => _ = list.remove(i),
                         _ if list.len() < EFFECTS => list.push(Effect { kind: *kind, amount: 0.6, speed: 1.0 }),
-                        _ => self.say(format!("A clip can have {EFFECTS} effects. Take one off first, in the Look tab.")),
+                        _ => self.say(format!("A clip can have {EFFECTS} effects. Take one off first, under Adjustment.")),
                     }
                     self.set_look(id, at, look);
                 }
@@ -697,6 +757,39 @@ impl App {
         let mut times = c.key_times().into_iter().map(|t| c.start + t);
         if back { times.rfind(|t| *t < self.playhead - gap) } else { times.find(|t| *t > self.playhead + gap) }
     }
+    /// The start or end of a clip before or after the playhead.
+    fn edge_beside(&self, back: bool) -> Option<f64> {
+        let gap = self.project.frame() / 2.0;
+        let edges = self.project.tracks.iter().flat_map(|t| &t.clips).flat_map(|c| [c.start, c.end()]);
+        let now = self.playhead;
+        if back { edges.filter(|t| *t < now - gap).reduce(f64::max) } else { edges.filter(|t| *t > now + gap).reduce(f64::min) }
+    }
+    /// Marks a beat where the playhead is, or takes that mark away.
+    fn mark_beat(&mut self) {
+        let (t, gap) = (self.playhead, self.project.frame() / 2.0);
+        let picked = self.selection.first().and_then(|id| self.project.clip_mut(*id));
+        let Some(c) = picked.filter(|c| c.start <= t && c.end() >= t) else { return self.say("Select a clip under the playhead first.") };
+        let at = c.src_at(t - c.start);
+        let before = c.beats.len();
+        c.beats.retain(|b| (b - at).abs() > gap);
+        if c.beats.len() == before {
+            c.beats.push(at);
+            c.beats.sort_by(f64::total_cmp);
+        }
+    }
+    fn fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        self.full = on;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+    }
+    fn start_form(&mut self) {
+        if self.project.duration() > 0.0 {
+            let size = self.project.height.min(self.project.width);
+            self.export = Some(ExportForm { kind: "mp4", size, encoder: self.encoders[0].0.into(), quality: 18, running: None });
+        }
+    }
+    fn name(&self) -> String {
+        self.path.as_ref().and_then(|p| p.file_stem()).map_or("Untitled".into(), |n| n.to_string_lossy().into_owned())
+    }
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -705,20 +798,20 @@ impl App {
             if icons::button(ui, icons::UNDO, "Undo (Ctrl Z)", !self.undo.is_empty() || self.project != self.settled, false) {
                 self.step(true);
             }
-            if icons::button(ui, icons::REDO, "Redo (Ctrl Y)", !self.redo.is_empty(), false) {
+            if icons::button(ui, icons::REDO, "Redo (Ctrl Shift Z)", !self.redo.is_empty(), false) {
                 self.step(false);
             }
             ui.separator();
-            if icons::button(ui, icons::SPLIT, "Split (S)", any, false) {
+            if icons::button(ui, icons::SPLIT, "Split (Ctrl B)", any, false) {
                 self.split();
             }
-            if icons::button(ui, icons::TRIM_LEFT, "Cut off everything before the playhead (Q)", any, false) {
+            if icons::button(ui, icons::TRIM_LEFT, "Delete left (Q)", any, false) {
                 self.trim_to_playhead(true);
             }
-            if icons::button(ui, icons::TRIM_RIGHT, "Cut off everything after the playhead (W)", any, false) {
+            if icons::button(ui, icons::TRIM_RIGHT, "Delete right (W)", any, false) {
                 self.trim_to_playhead(false);
             }
-            if icons::button(ui, icons::DELETE, "Delete", some, false) {
+            if icons::button(ui, icons::DELETE, "Delete (Del)", some, false) {
                 self.delete(false);
             }
             ui.separator();
@@ -734,7 +827,7 @@ impl App {
                 self.seek(next.unwrap());
             }
             ui.separator();
-            if icons::button(ui, icons::FREEZE, "Freeze the picture here", any, false) {
+            if icons::button(ui, icons::FREEZE, "Freeze", any, false) {
                 self.freeze();
             }
             if icons::button(ui, icons::REVERSE, "Reverse", any, false)
@@ -748,26 +841,29 @@ impl App {
                 let (look, at) = self.look_now(id);
                 self.set_look(id, at, Look { flip_h: !look.flip_h, ..look });
             }
-            if icons::button(ui, icons::ROTATE, "Turn a quarter", any, false)
+            if icons::button(ui, icons::ROTATE, "Rotate", any, false)
                 && let Some(id) = self.focus().map(|c| c.id)
             {
                 let a = &mut self.project.clip_mut(id).unwrap().rotation;
                 a.base = (a.base + 90.0) % 360.0;
                 a.keys.iter_mut().for_each(|k| k.v += 90.0);
             }
-            if icons::button(ui, icons::DETACH, "Put the sound on its own track", any, false) {
+            if icons::button(ui, icons::DETACH, "Extract audio (Ctrl Shift S)", any, false) {
                 self.detach();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(6.0);
                 let zoom = egui::Slider::new(&mut self.view.zoom, 4.0..=600.0).logarithmic(true).show_value(false);
                 ui.add(zoom).on_hover_text("Zoom (Ctrl wheel)");
-                if icons::button(ui, icons::FIT, "Show the whole timeline", any, false) {
+                if icons::button(ui, icons::FIT, "Zoom to fit (Shift Z)", any, false) {
                     self.view.fit(self.project.duration());
                 }
-                icons::button(ui, icons::MAGNET, "Snap to edges and beats", true, self.view.snap).then(|| self.view.snap = !self.view.snap);
+                if icons::button(ui, icons::MAIN, "Main track magnet (P)", true, self.project.magnet) {
+                    self.project.magnet = !self.project.magnet;
+                }
+                icons::button(ui, icons::MAGNET, "Auto snapping (N)", true, self.view.snap).then(|| self.view.snap = !self.view.snap);
                 let on = self.recorder.is_some();
-                if icons::button(ui, icons::MICROPHONE, if on { "Stop recording" } else { "Record your voice" }, true, on) {
+                if icons::button(ui, icons::MICROPHONE, if on { "Stop recording" } else { "Record" }, true, on) {
                     self.record();
                 }
             });
@@ -896,7 +992,7 @@ impl App {
                     self.tab = Tab::Media;
                     self.left_out = lost;
                     if gone > 0 {
-                        self.left_out.insert(0, format!("Files not where CapCut left them: {gone}. Use Find missing files in the media list."));
+                        self.left_out.insert(0, format!("Files not where CapCut left them: {gone}. Use Find missing files under Media."));
                     }
                     self.view.fit(self.project.duration());
                     self.say("Opened a copy. CapCut's own project stays as it is.");
@@ -931,6 +1027,10 @@ impl App {
         if ctx.input(|i| i.pointer.any_down()) || quiet < wait {
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
+        }
+        if self.project.magnet && self.settled.magnet && self.project.tracks.first() != self.settled.tracks.first() {
+            let before = self.settled.clone();
+            self.project.close_gaps(&before);
         }
         let sound_changed = sound(&self.project) != sound(&self.settled);
         self.undo.push(std::mem::replace(&mut self.settled, self.project.clone()));
@@ -1063,7 +1163,10 @@ impl App {
             let on_timeline = pos.is_some_and(|p| self.view.lanes.contains(p));
             self.import(dropped, on_timeline.then_some(self.playhead));
         }
-        if ctx.egui_wants_keyboard_input() || self.export.is_some() || self.asking.is_some() || !self.left_out.is_empty() {
+        if self.full && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, K::Escape)) {
+            self.fullscreen(ctx, false);
+        }
+        if self.home.is_some() || self.canvas || self.shortcuts || ctx.egui_wants_keyboard_input() || self.export.is_some() || self.asking.is_some() || !self.left_out.is_empty() {
             return;
         }
         let hit = |m: Modifiers, k: K| ctx.input_mut(|i| i.consume_key(m, k));
@@ -1075,7 +1178,51 @@ impl App {
             self.step(true);
         }
         if hit(cmd | shift, K::S) {
-            self.save(true);
+            self.detach();
+        }
+        if hit(cmd | shift, K::B) {
+            self.selection.clear();
+            self.split();
+        }
+        if hit(cmd, K::B) {
+            self.split();
+        }
+        if hit(cmd, K::E) {
+            self.start_form();
+        }
+        if hit(cmd, K::F) {
+            self.fullscreen(ctx, !self.full);
+        }
+        if hit(cmd, K::J) {
+            self.mark_beat();
+        }
+        if hit(cmd, K::R) {
+            self.side = inspector::Side::Speed;
+        }
+        if hit(cmd, K::Equals) || hit(cmd, K::Plus) {
+            self.view.zoom = (self.view.zoom * 1.25).min(1500.0);
+        }
+        if hit(cmd, K::Minus) {
+            self.view.zoom = (self.view.zoom / 1.25).max(1.0);
+        }
+        if hit(shift, K::Z) {
+            self.view.fit(self.project.duration());
+        }
+        if hit(shift | Modifiers::ALT, K::K) {
+            self.toggle_key();
+        }
+        if hit(none, K::P) {
+            self.project.magnet = !self.project.magnet;
+        }
+        if hit(none, K::N) {
+            self.view.snap = !self.view.snap;
+        }
+        for (k, back) in [(K::ArrowUp, true), (K::ArrowDown, false)] {
+            if hit(none, k)
+                && let Some(t) = self.edge_beside(back)
+            {
+                self.seek(t);
+            }
         }
         if hit(cmd, K::S) {
             self.save(false);
@@ -1097,8 +1244,11 @@ impl App {
             let end = c.iter().map(|c| c.1.end()).fold(0.0, f64::max);
             self.paste(c, end);
         }
+        let with_shift = ctx.input(|i| i.modifiers.shift);
         for e in ctx.input(|i| i.events.clone()) {
             match e {
+                egui::Event::Copy if with_shift => self.style = self.selection.first().and_then(|id| self.project.clip(*id)).cloned(),
+                egui::Event::Paste(_) if with_shift => self.paste_style(),
                 egui::Event::Copy | egui::Event::Cut if !self.selection.is_empty() => {
                     if let Ok(s) = serde_json::to_string(&self.copied()) {
                         ctx.copy_text(s);
@@ -1162,13 +1312,19 @@ impl App {
     // ---- panels ----
 
     fn top(&mut self, ui: &mut egui::Ui) {
+        let whole = ui.max_rect();
         ui.horizontal_centered(|ui| {
             let ctx = ui.ctx().clone();
-            ui.menu_button("File", |ui| {
-                if ui.button("New").clicked() {
+            ui.label(egui::RichText::new("Offcut").strong().size(15.0).color(Color32::WHITE));
+            ui.add_space(6.0);
+            ui.menu_button("Menu", |ui| {
+                if ui.button("Back to home page").clicked() {
+                    self.ask_then(&ctx, Then::Home);
+                }
+                if ui.button("New project").clicked() {
                     self.ask_then(&ctx, Then::New);
                 }
-                if ui.button("Open…").clicked() {
+                if ui.button("Open project…").clicked() {
                     self.ask_then(&ctx, Then::Open(None));
                 }
                 ui.menu_button("Open from CapCut", |ui| {
@@ -1192,10 +1348,10 @@ impl App {
                     self.save(true);
                 }
                 ui.separator();
-                if ui.button("Import media…").clicked() {
+                if ui.button("Import…").clicked() {
                     self.pick_files();
                 }
-                if ui.add_enabled(self.project.duration() > 0.0, egui::Button::new("Save this frame…")).clicked()
+                if ui.add_enabled(self.project.duration() > 0.0, egui::Button::new("Export still frame…")).clicked()
                     && let Some(path) = rfd::FileDialog::new().add_filter("Picture", &["png"]).set_file_name("frame.png").save_file()
                 {
                     let (p, t, tx, device, queue) = (self.project.clone(), self.playhead, self.tx.clone(), self.gpu.device.clone(), self.gpu.queue.clone());
@@ -1206,112 +1362,232 @@ impl App {
                     });
                 }
             });
-            ui.menu_button("Canvas", |ui| {
-                let p = &mut self.project;
-                let sizes = [("Landscape", 1920, 1080), ("Portrait", 1080, 1920), ("Square", 1080, 1080), ("Feed", 1080, 1350), ("Classic", 1440, 1080), ("Cinema", 2560, 1080), ("4K", 3840, 2160)];
-                for (name, w, h) in sizes {
-                    if ui.radio((p.width, p.height) == (w, h), format!("{name}, {w} × {h}")).clicked() {
-                        (p.width, p.height) = (w, h);
-                    }
-                }
-                ui.separator();
-                for fps in [24, 25, 30, 50, 60] {
-                    ui.radio_value(&mut p.fps, fps, format!("{fps} frames per second"));
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Background");
-                    ui.color_edit_button_srgb(&mut p.background);
-                    ui.checkbox(&mut p.background_blur, "Blurred picture");
-                });
-            });
-            ui.menu_button("Preview", |ui| {
-                for h in [360, 540, 720, 1080] {
-                    ui.radio_value(&mut self.preview_height, h, format!("{h}p"));
-                }
-            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let go = egui::Button::new(egui::RichText::new("Export").color(Color32::BLACK)).fill(ACCENT);
-                if ui.add_enabled(self.project.duration() > 0.0, go).clicked() {
-                    let size = self.project.height.min(self.project.width);
-                    self.export = Some(ExportForm { kind: "mp4", size, encoder: self.encoders[0].0.into(), quality: 18, running: None });
+                if ui.add_enabled(self.project.duration() > 0.0, go).on_hover_text("Export (Ctrl E)").clicked() {
+                    self.start_form();
                 }
-                let name = self.path.as_ref().and_then(|p| p.file_stem()).map_or("Untitled".into(), |n| n.to_string_lossy().into_owned());
-                ui.weak(if self.unsaved() { format!("{name} (not saved)") } else { name });
+                if icons::button(ui, icons::KEYBOARD, "Shortcuts", true, false) {
+                    self.shortcuts = true;
+                }
                 if self.busy > 0 {
                     ui.spinner();
                 }
-                if let Some((s, at)) = &self.note
-                    && at.elapsed().as_secs() < 8
-                {
-                    ui.add(egui::Label::new(egui::RichText::new(s).color(ACCENT)).truncate());
-                    ui.ctx().request_repaint_after(Duration::from_secs(1));
+            });
+        });
+        let name = if self.unsaved() { format!("{} (not saved)", self.name()) } else { self.name() };
+        ui.painter().text(whole.center(), Align2::CENTER_CENTER, name, FontId::proportional(13.0), Color32::from_gray(210));
+    }
+
+    /// The start screen.
+    fn home(&mut self, ui: &mut egui::Ui, home: &Home) {
+        let ctx = ui.ctx().clone();
+        let room = ui.available_rect_before_wrap();
+        let wide = (room.width() - 80.0).clamp(300.0, 1100.0);
+        let page = Rect::from_min_max(pos2(room.center().x - wide / 2.0, room.top() + 24.0), pos2(room.center().x + wide / 2.0, room.bottom() - 10.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {
+            let (rect, r) = ui.allocate_exact_size(vec2(wide, 110.0), Sense::click());
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "New project"));
+            ui.painter().rect_filled(rect, 8.0, if r.hovered() { ACCENT.gamma_multiply(0.45) } else { ACCENT.gamma_multiply(0.28) });
+            icons::paint(ui.painter(), icons::PLUS, rect.center() - vec2(0.0, 14.0), 24.0, Color32::WHITE);
+            ui.painter().text(rect.center() + vec2(0.0, 20.0), Align2::CENTER_CENTER, "New project", FontId::proportional(15.0), Color32::WHITE);
+            if r.clicked() {
+                self.home = None;
+            }
+            ui.add_space(18.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Projects").strong().size(16.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Open project…").clicked() {
+                        self.go(&ctx, Then::Open(None));
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            if home.recent.is_empty() && home.capcut.is_empty() {
+                ui.weak("Projects you save show up here, and so do the ones from CapCut.");
+            }
+            let of = |p: &PathBuf| p.file_stem().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+            let mine = home.recent.iter().map(|p| (of(p), "Offcut", p, None, Then::Open(Some(p.clone()))));
+            let theirs = home.capcut.iter().map(|(name, file, cover)| (name.clone(), "CapCut", file, Some(cover), Then::Bring(file.clone())));
+            let cards: Vec<_> = mine.chain(theirs).collect();
+            let n = ((wide + 12.0) / 172.0).floor().max(2.0);
+            let w = (wide - 14.0 - 12.0 * (n - 1.0)) / n;
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                for line in cards.chunks(n as usize) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        for (name, from, file, cover, then) in line {
+                            let (rect, r) = ui.allocate_exact_size(vec2(w, w * 9.0 / 16.0 + 46.0), Sense::click());
+                            let r = r.on_hover_text(file.display().to_string());
+                            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+                            let p = ui.painter_at(rect);
+                            let pic = Rect::from_min_size(rect.min, vec2(w, w * 9.0 / 16.0));
+                            p.rect_filled(pic, 6.0, RAISED);
+                            match cover.and_then(|c| self.sketches.get(c)).and_then(|s| s.thumbs.first()) {
+                                Some((_, t)) => _ = p.image(t.id(), pic, WHOLE, Color32::WHITE),
+                                None => icons::paint(&p, icons::MEDIA, pic.center(), 26.0, DIM),
+                            }
+                            if r.hovered() {
+                                p.rect_stroke(pic, 6.0, Stroke::new(1.5, ACCENT), StrokeKind::Inside);
+                            }
+                            p.text(pic.left_bottom() + vec2(2.0, 5.0), Align2::LEFT_TOP, name, FontId::proportional(13.0), Color32::from_gray(225));
+                            p.text(pic.left_bottom() + vec2(2.0, 23.0), Align2::LEFT_TOP, from, FontId::proportional(11.0), DIM);
+                            if r.clicked() {
+                                self.go(&ctx, then.clone());
+                            }
+                        }
+                    });
                 }
             });
         });
     }
 
-    pub fn media_list(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
+    /// What the video is like: its shape, size and speed.
+    fn canvas(&mut self, ui: &mut egui::Ui) {
+        let p = &mut self.project;
+        let sizes = [("Landscape", 1920, 1080), ("Portrait", 1080, 1920), ("Square", 1080, 1080), ("Feed", 1080, 1350), ("Classic", 1440, 1080), ("Cinema", 2560, 1080), ("4K", 3840, 2160)];
+        for (name, w, h) in sizes {
+            if ui.radio((p.width, p.height) == (w, h), format!("{name}, {w} × {h}")).clicked() {
+                (p.width, p.height) = (w, h);
+            }
+        }
+        ui.separator();
+        for fps in [24, 25, 30, 50, 60] {
+            ui.radio_value(&mut p.fps, fps, format!("{fps} frames per second"));
+        }
+        ui.separator();
         ui.horizontal(|ui| {
-            ui.strong("Media");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Import").clicked() {
-                    self.pick_files();
-                }
-            });
+            ui.label("Background");
+            ui.color_edit_button_srgb(&mut p.background);
+            ui.checkbox(&mut p.background_blur, "Blurred picture");
         });
-        ui.add_space(4.0);
+    }
+
+    /// The look of everything, shown while nothing is selected.
+    pub fn details(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Details").color(ACCENT));
+        ui.separator();
+        let p = &self.project;
+        let shape = match (p.width, p.height) {
+            (w, h) if w * 9 == h * 16 => "16:9".into(),
+            (w, h) if w * 16 == h * 9 => "9:16".into(),
+            (w, h) if w == h => "1:1".into(),
+            (w, h) if w * 3 == h * 4 => "4:3".into(),
+            (w, h) if w * 4 == h * 3 => "3:4".into(),
+            (w, h) => format!("{:.2}:1", w as f64 / h as f64),
+        };
+        let rows = [
+            ("Name:", self.name()),
+            ("Path:", self.path.as_ref().map_or("Not saved yet".into(), |p| p.display().to_string())),
+            ("Aspect ratio:", shape),
+            ("Resolution:", format!("{} × {}", p.width, p.height)),
+            ("Frame rate:", format!("{}.00fps", p.fps)),
+            ("Imported media:", "Stays in its original location".into()),
+        ];
+        egui::Grid::new("details").num_columns(2).spacing([18.0, 12.0]).show(ui, |ui| {
+            for (name, value) in rows {
+                ui.label(egui::RichText::new(name).color(DIM));
+                ui.add(egui::Label::new(value).wrap());
+                ui.end_row();
+            }
+        });
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
+            if ui.button("Modify").clicked() {
+                self.canvas = true;
+            }
+        });
+    }
+
+    pub fn media_list(&mut self, ui: &mut egui::Ui) {
         if self.project.media.is_empty() {
-            ui.weak("Drop videos, pictures and music here.");
-            ui.allocate_space(ui.available_size());
+            let (rect, r) = ui.allocate_exact_size(ui.available_size() - vec2(0.0, 4.0), Sense::click());
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Import"));
+            let p = ui.painter();
+            p.rect_filled(rect, 6.0, if r.hovered() { RAISED } else { Color32::from_rgb(34, 34, 38) });
+            let at = rect.center();
+            p.circle_filled(at - vec2(0.0, 16.0), 13.0, ACCENT);
+            icons::paint(p, icons::PLUS, at - vec2(0.0, 16.0), 12.0, Color32::BLACK);
+            p.text(at + vec2(0.0, 12.0), Align2::CENTER_CENTER, "Import", FontId::proportional(14.0), Color32::from_gray(225));
+            p.text(at + vec2(0.0, 31.0), Align2::CENTER_CENTER, "Videos, photos and audio. You can also drop them here.", FontId::proportional(11.5), DIM);
+            if r.clicked() {
+                self.pick_files();
+            }
             return;
         }
         let (mut place, mut remove, mut relink) = (None, None, None);
-        if self.project.media.iter().any(|m| !m.path.exists())
-            && ui.button("Find missing files…").clicked()
-            && let Some(dir) = rfd::FileDialog::new().pick_folder()
-        {
-            self.find_missing(dir, &ui.ctx().clone());
-        }
+        ui.horizontal(|ui| {
+            if ui.button("Import").clicked() {
+                self.pick_files();
+            }
+            if self.project.media.iter().any(|m| !m.path.exists())
+                && ui.button("Find missing files…").clicked()
+                && let Some(dir) = rfd::FileDialog::new().pick_folder()
+            {
+                self.find_missing(dir, &ui.ctx().clone());
+            }
+        });
+        ui.add_space(2.0);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for m in &self.project.media {
-                let gone = !m.path.exists();
-                let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click_and_drag());
-                let r = r.on_hover_text(format!("{}\nDouble-click to add at the playhead, or drag to the timeline", m.path.display()));
-                r.dnd_set_drag_payload(m.id);
-                let p = ui.painter_at(rect);
-                if r.hovered() {
-                    p.rect_filled(rect, 4.0, Color32::from_gray(44));
-                }
-                let pic = Rect::from_min_size(rect.min + vec2(3.0, 3.0), vec2(71.0, 40.0));
-                p.rect_filled(pic, 3.0, Color32::from_gray(18));
-                if let Some((_, t)) = self.sketches.get(&m.path).and_then(|l| l.thumbs.first()) {
-                    p.image(t.id(), pic, WHOLE, Color32::WHITE);
-                } else if m.kind == MediaKind::Audio {
-                    p.text(pic.center(), Align2::CENTER_CENTER, "audio", FontId::proportional(12.0), Color32::from_gray(150));
-                }
-                let x = pic.right() + 8.0;
-                let col = if gone { Color32::from_rgb(230, 90, 80) } else { Color32::from_gray(220) };
-                p.text(pos2(x, rect.top() + 7.0), Align2::LEFT_TOP, m.name(), FontId::proportional(13.0), col);
-                let info = match m.kind {
-                    _ if gone => "missing".to_string(),
-                    MediaKind::Image => format!("{} × {}", m.width, m.height),
-                    _ => clock(m.duration, 0),
-                };
-                p.text(pos2(x, rect.top() + 25.0), Align2::LEFT_TOP, info, FontId::proportional(11.5), Color32::from_gray(140));
-                if r.double_clicked() {
-                    place = Some(m.id);
-                }
-                r.context_menu(|ui| {
-                    if ui.button("Add at playhead").clicked() {
-                        place = Some(m.id);
-                    }
-                    if ui.button("Find file…").clicked() {
-                        relink = Some(m.id);
-                    }
-                    if ui.button("Remove").clicked() {
-                        remove = Some(m.id);
+            let room = ui.available_width() - 4.0;
+            let n = ((room + 8.0) / 116.0).floor().max(1.0);
+            let w = (room - 8.0 * (n - 1.0)) / n;
+            for line in self.project.media.chunks(n as usize) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for m in line {
+                        let gone = !m.path.exists();
+                        let used = self.project.tracks.iter().flat_map(|t| &t.clips).any(|c| c.source == Source::Media(m.id));
+                        let high = w * 9.0 / 16.0;
+                        let (rect, r) = ui.allocate_exact_size(vec2(w, high + 22.0), Sense::click_and_drag());
+                        let r = r.on_hover_text(m.path.display().to_string());
+                        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, m.name()));
+                        r.dnd_set_drag_payload(m.id);
+                        let p = ui.painter_at(rect);
+                        let pic = Rect::from_min_size(rect.min, vec2(w, high));
+                        p.rect_filled(pic, 4.0, RAISED);
+                        if let Some((_, t)) = self.sketches.get(&m.path).and_then(|l| l.thumbs.first()) {
+                            p.image(t.id(), pic, WHOLE, Color32::WHITE);
+                        } else if m.kind == MediaKind::Audio {
+                            icons::paint(&p, icons::AUDIO, pic.center(), 24.0, ACCENT);
+                        }
+                        let badge = |at: egui::Pos2, left: bool, s: &str, color| {
+                            let g = p.layout_no_wrap(s.into(), FontId::proportional(10.5), color);
+                            let size = g.size() + vec2(8.0, 3.0);
+                            let b = Rect::from_min_size(if left { at } else { at - vec2(size.x, 0.0) }, size);
+                            p.rect_filled(b, 3.0, Color32::from_black_alpha(170));
+                            p.galley(b.min + vec2(4.0, 1.5), g, color);
+                        };
+                        if gone {
+                            badge(pic.min + vec2(4.0, 4.0), true, "Missing", Color32::from_rgb(255, 110, 100));
+                        } else if used {
+                            badge(pic.min + vec2(4.0, 4.0), true, "Added", Color32::WHITE);
+                        }
+                        if m.kind != MediaKind::Image {
+                            badge(pic.right_top() + vec2(-4.0, 4.0), false, &clock(m.duration, 0), Color32::WHITE);
+                        }
+                        let plus = Rect::from_center_size(pic.right_bottom() - vec2(14.0, 14.0), vec2(20.0, 20.0));
+                        if r.hovered() {
+                            p.rect_stroke(pic, 4.0, Stroke::new(1.0, ACCENT), StrokeKind::Inside);
+                            p.circle_filled(plus.center(), 9.0, ACCENT);
+                            icons::paint(&p, icons::PLUS, plus.center(), 9.0, Color32::BLACK);
+                        }
+                        p.text(pic.left_bottom() + vec2(1.0, 4.0), Align2::LEFT_TOP, m.name(), FontId::proportional(11.5), Color32::from_gray(200));
+                        let on_plus = r.clicked() && r.interact_pointer_pos().is_some_and(|at| plus.contains(at));
+                        if on_plus || r.double_clicked() {
+                            place = Some(m.id);
+                        }
+                        r.context_menu(|ui| {
+                            if ui.button("Add to track").clicked() {
+                                place = Some(m.id);
+                            }
+                            if ui.button("Link media…").clicked() {
+                                relink = Some(m.id);
+                            }
+                            if ui.button("Delete").clicked() {
+                                remove = Some(m.id);
+                            }
+                        });
                     }
                 });
             }
@@ -1339,7 +1615,11 @@ impl App {
     fn preview(&mut self, ui: &mut egui::Ui) {
         let transport = 34.0;
         let area = ui.available_rect_before_wrap();
-        let stage = Rect::from_min_max(area.min, area.max - vec2(0.0, transport));
+        let head = if self.full { 0.0 } else { 24.0 };
+        if !self.full {
+            ui.painter().text(area.min + vec2(2.0, 2.0), Align2::LEFT_TOP, "Player", FontId::proportional(13.0), Color32::from_gray(210));
+        }
+        let stage = Rect::from_min_max(area.min + vec2(0.0, head), area.max - vec2(0.0, transport));
         let (pw, ph) = (self.project.width as f32, self.project.height as f32);
         let fit = ((stage.width() - 16.0) / pw).min((stage.height() - 16.0) / ph).max(0.01);
         let canvas = Rect::from_center_size(stage.center(), vec2(pw * fit, ph * fit));
@@ -1360,23 +1640,53 @@ impl App {
                 ui.ctx().request_repaint_after(Duration::from_millis(10));
             }
         }
-        ui.painter().rect_filled(area, 0.0, Color32::from_gray(15));
         let p = ui.painter_at(stage);
+        p.rect_filled(stage, 0.0, Color32::from_rgb(20, 20, 23));
         if let Some((id, _)) = &self.preview {
             p.image(*id, canvas, WHOLE, Color32::WHITE);
         }
         self.direct(ui, stage, canvas, t);
 
         let bar = Rect::from_min_max(pos2(area.left(), area.bottom() - transport), area.max);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(8.0, 4.0))), |ui| {
+        let play = Rect::from_center_size(bar.center(), vec2(34.0, 28.0));
+        let r = ui.interact(play, ui.scope_id().with("play"), Sense::click());
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, if self.playing { "Pause" } else { "Play" }));
+        let color = if r.hovered() { ACCENT } else { Color32::WHITE };
+        let c = play.center();
+        if self.playing {
+            for x in [-4.0, 4.0] {
+                ui.painter().rect_filled(Rect::from_center_size(c + vec2(x, 0.0), vec2(4.0, 14.0)), 1.0, color);
+            }
+        } else {
+            ui.painter().add(egui::Shape::convex_polygon(vec![c + vec2(-5.0, -8.0), c + vec2(8.0, 0.0), c + vec2(-5.0, 8.0)], color, Stroke::NONE));
+        }
+        if r.clicked() {
+            self.toggle_play();
+        }
+        ui.scope_builder(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(4.0, 4.0))), |ui| {
             ui.horizontal_centered(|ui| {
-                if ui.add_sized([64.0, 24.0], egui::Button::new(if self.playing { "Pause" } else { "Play" })).clicked() {
-                    self.toggle_play();
-                }
                 let fps = self.project.fps;
-                ui.monospace(format!("{}  /  {}", clock(self.playhead, fps), clock(self.project.duration(), fps)));
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(egui::RichText::new(timecode(self.playhead, fps)).color(ACCENT).size(12.0));
+                ui.label(egui::RichText::new(timecode(self.project.duration(), fps)).color(DIM).size(12.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak(format!("{} × {}, {fps} fps", self.project.width, self.project.height));
+                    if icons::button(ui, icons::FULL, "Full screen (Ctrl F)", true, self.full) {
+                        let ctx = ui.ctx().clone();
+                        self.fullscreen(&ctx, !self.full);
+                    }
+                    ui.menu_button("Ratio", |ui| {
+                        let p = &mut self.project;
+                        for (name, w, h) in RATIOS {
+                            if ui.radio(p.width * h == p.height * w, name).clicked() {
+                                (p.width, p.height) = (w, h);
+                            }
+                        }
+                    });
+                    ui.menu_button(format!("{}p", self.preview_height), |ui| {
+                        for h in [360, 540, 720, 1080] {
+                            ui.radio_value(&mut self.preview_height, h, format!("{h}p"));
+                        }
+                    });
                 });
             });
         });
@@ -1485,6 +1795,35 @@ impl App {
                     self.left_out.clear();
                 }
             });
+        }
+        if self.canvas {
+            let closed = egui::Modal::new(egui::Id::unique("canvas")).show(ctx, |ui| {
+                ui.set_width(300.0);
+                ui.heading("Project settings");
+                ui.add_space(6.0);
+                self.canvas(ui);
+                ui.add_space(8.0);
+                ui.button("OK").clicked()
+            });
+            self.canvas = !(closed.inner || closed.should_close());
+        }
+        if self.shortcuts {
+            let closed = egui::Modal::new(egui::Id::unique("shortcuts")).show(ctx, |ui| {
+                ui.heading("Shortcuts");
+                ui.add_space(6.0);
+                inspector::help(ui);
+                ui.add_space(8.0);
+                ui.button("OK").clicked()
+            });
+            self.shortcuts = !(closed.inner || closed.should_close());
+        }
+        if let Some((s, at)) = &self.note
+            && at.elapsed().as_secs() < 8
+        {
+            egui::Area::new(egui::Id::unique("note")).anchor(Align2::CENTER_TOP, vec2(0.0, 48.0)).interactable(false).show(ctx, |ui| {
+                egui::Frame::new().fill(Color32::from_rgb(58, 58, 64)).corner_radius(6).inner_margin(10).show(ui, |ui| ui.label(s));
+            });
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
         let Some(mut form) = self.export.take() else { return };
         let mut keep = true;
@@ -1611,17 +1950,32 @@ impl eframe::App for App {
             self.ask_then(&ctx, Then::Quit);
         }
         self.keys(&ctx);
-        egui::Panel::top("top").exact_size(38.0).show(ui, |ui| self.top(ui));
+        let back = egui::Frame::new().fill(BACK);
+        if let Some(home) = self.home.take() {
+            self.home = Some(Home { recent: vec![], capcut: vec![] });
+            egui::CentralPanel::default().frame(back).show(ui, |ui| self.home(ui, &home));
+            // Unless something was opened meanwhile.
+            self.home = self.home.take().map(|_| home);
+            return self.windows(&ctx);
+        }
+        if self.full {
+            egui::CentralPanel::default().frame(back).show(ui, |ui| self.preview(ui));
+            self.settle(&ctx);
+            return;
+        }
+        let card = || egui::Frame::new().fill(PANEL).corner_radius(6).inner_margin(8).outer_margin(2);
+        ui.painter().rect_filled(ui.max_rect(), 0.0, BACK);
+        egui::Panel::top("top").exact_size(38.0).frame(back.inner_margin(egui::Margin::symmetric(10, 0))).show_separator_line(false).show(ui, |ui| self.top(ui));
         if let Some(a) = &self.alarm {
             egui::Panel::top("alarm").show(ui, |ui| ui.colored_label(Color32::from_rgb(255, 110, 90), a));
         }
-        egui::Panel::bottom("timeline").resizable(true).default_size(290.0).size_range(140.0..=600.0).show(ui, |ui| {
+        egui::Panel::bottom("timeline").frame(card()).show_separator_line(false).resizable(true).default_size(310.0).size_range(140.0..=600.0).show(ui, |ui| {
             self.toolbar(ui);
             timeline::show(self, ui);
         });
-        egui::Panel::left("media").resizable(true).default_size(310.0).size_range(200.0..=520.0).show(ui, |ui| library::show(self, ui));
-        egui::Panel::right("inspector").resizable(true).default_size(310.0).size_range(260.0..=460.0).show(ui, |ui| inspector::show(self, ui));
-        egui::CentralPanel::no_frame().show(ui, |ui| self.preview(ui));
+        egui::Panel::left("media").frame(card()).show_separator_line(false).resizable(true).default_size(462.0).size_range(240.0..=640.0).show(ui, |ui| library::show(self, ui));
+        egui::Panel::right("inspector").frame(card()).show_separator_line(false).resizable(true).default_size(340.0).size_range(280.0..=480.0).show(ui, |ui| inspector::show(self, ui));
+        egui::CentralPanel::default().frame(card()).show(ui, |ui| self.preview(ui));
         self.windows(&ctx);
         if egui::DragAndDrop::has_any_payload(&ctx) {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -1736,16 +2090,45 @@ pub fn clock(t: f64, fps: u32) -> String {
     if fps == 0 { hms } else { format!("{hms}.{:02}", frames % fps as u64) }
 }
 
+/// Hours, minutes, seconds and frames.
+fn timecode(t: f64, fps: u32) -> String {
+    let frames = (t * fps.max(1) as f64 + 1e-6).floor() as u64;
+    let (s, fps) = (frames / fps.max(1) as u64, fps.max(1) as u64);
+    format!("{:02}:{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60, frames % fps)
+}
+
+const RATIOS: [(&str, u32, u32); 8] =
+    [("16:9", 1920, 1080), ("4:3", 1440, 1080), ("2.35:1", 2538, 1080), ("2:1", 2160, 1080), ("9:16", 1080, 1920), ("3:4", 1080, 1440), ("4:5", 1080, 1350), ("1:1", 1080, 1080)];
+
+/// Projects opened lately, newest first.
+fn recent() -> Vec<PathBuf> {
+    let list = data_dir().and_then(|d| std::fs::read_to_string(d.join("recent.txt")).ok()).unwrap_or_default();
+    list.lines().map(PathBuf::from).collect()
+}
+fn remember(path: &Path) {
+    let Some(dir) = data_dir() else { return };
+    let path = std::path::absolute(path).unwrap_or(path.to_owned());
+    let list = std::iter::once(path.clone()).chain(recent().into_iter().filter(|p| *p != path)).take(20);
+    std::fs::write(dir.join("recent.txt"), list.map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n")).ok();
+}
+
 fn style(ctx: &egui::Context) {
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
     ctx.set_theme(egui::Theme::Dark);
     ctx.all_styles_mut(|s| {
         let v = &mut s.visuals;
         *v = egui::Visuals::dark();
-        v.panel_fill = Color32::from_gray(27);
-        v.window_fill = Color32::from_gray(33);
-        v.extreme_bg_color = Color32::from_gray(17);
-        v.selection.bg_fill = Color32::from_rgb(0x7A, 0x4A, 0x22);
+        v.panel_fill = PANEL;
+        v.window_fill = Color32::from_rgb(36, 36, 40);
+        v.extreme_bg_color = Color32::from_rgb(40, 40, 45);
+        v.selection.bg_fill = Color32::from_rgb(0, 122, 130);
         v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+        v.slider_trailing_fill = true;
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(46, 46, 51));
+        for (w, gray) in [(&mut v.widgets.inactive, 46), (&mut v.widgets.hovered, 60), (&mut v.widgets.active, 72), (&mut v.widgets.open, 56)] {
+            (w.weak_bg_fill, w.bg_fill) = (Color32::from_gray(gray), Color32::from_gray(gray + 8));
+            (w.bg_stroke, w.expansion) = (Stroke::NONE, 0.0);
+        }
         v.override_text_color = Some(Color32::from_gray(222));
         s.spacing.item_spacing = vec2(6.0, 5.0);
         s.spacing.button_padding = vec2(8.0, 4.0);

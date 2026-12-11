@@ -1,5 +1,6 @@
 //! The panel on the left: everything that can be added.
-use crate::app::{ACCENT, App};
+use crate::app::{ACCENT, App, DIM, RAISED};
+use crate::icons::{self, Icon};
 use crate::model::*;
 use crate::render::{Cell, Compositor};
 use crate::{presets, sounds};
@@ -15,19 +16,58 @@ pub enum Tab {
     Stickers,
     Effects,
     Transitions,
+    Captions,
     Filters,
     Adjust,
 }
-const TABS: [(Tab, &str); 8] = [
-    (Tab::Media, "Media"),
-    (Tab::Audio, "Audio"),
-    (Tab::Text, "Text"),
-    (Tab::Stickers, "Stickers"),
-    (Tab::Effects, "Effects"),
-    (Tab::Transitions, "Transitions"),
-    (Tab::Filters, "Filters"),
-    (Tab::Adjust, "Adjust"),
+const TABS: [(Tab, &str, Icon); 9] = [
+    (Tab::Media, "Media", icons::MEDIA),
+    (Tab::Audio, "Audio", icons::AUDIO),
+    (Tab::Text, "Text", icons::TEXT),
+    (Tab::Stickers, "Stickers", icons::STICKER),
+    (Tab::Effects, "Effects", icons::EFFECTS),
+    (Tab::Transitions, "Transitions", icons::TRANSITIONS),
+    (Tab::Captions, "Captions", icons::CAPTIONS),
+    (Tab::Filters, "Filters", icons::FILTERS),
+    (Tab::Adjust, "Adjustment", icons::ADJUST),
 ];
+
+/// The groups on the left of a tab, and the tiles in each. The ones without tiles show everything.
+fn groups(tab: Tab) -> &'static [(&'static str, &'static [&'static str])] {
+    match tab {
+        Tab::Media => &[("Import", &[])],
+        Tab::Audio => &[("Sound effects", &[])],
+        Tab::Text => &[("Add text", &[])],
+        Tab::Stickers => &[("Emoji", &[]), ("Shapes", &[])],
+        Tab::Captions => &[("Add captions", &[])],
+        Tab::Adjust => &[("Customized", &[])],
+        Tab::Effects => &[
+            ("All", &[]),
+            ("Motion", &["Camera shake", "Zoom pulse", "Wave", "Ripple", "Swirl", "Film roll", "Zoom blur"]),
+            ("Glitch", &["Glitch", "RGB split", "Negative", "Color cycle", "Night vision", "Heat camera", "Mosaic"]),
+            ("Retro", &["VHS", "Old screen", "Old film", "Cinema bars"]),
+            ("Light", &["Glow", "Neon edges", "Light leak", "Flash", "Sparkle", "Spotlight"]),
+            ("Comic", &["Pencil", "Poster", "Comic dots"]),
+            ("Lens", &["Fisheye", "Mirror", "Kaleidoscope", "Four up"]),
+            ("Nature", &["Snow", "Rain"]),
+        ],
+        Tab::Transitions => &[
+            ("All", &[]),
+            ("Basic", &["Crossfade", "Dip to black", "Flash", "Blur", "Glow", "Strobe"]),
+            ("Camera", &["Zoom", "Punch in", "Pull out", "Spin", "Swing", "Shake", "Flip", "Pop"]),
+            ("Slide", &["Slide", "Slide up", "Slide right", "Slide down", "Cover", "Drop in", "Whip pan", "Whip up", "Squeeze", "Stretch"]),
+            ("Mask", &["Wipe", "Wipe up", "Wipe left", "Wipe down", "Diagonal", "Circle", "Diamond", "Clock", "Blinds", "Shutters", "Doors", "Checkers"]),
+            ("Glitch", &["Glitch", "Mosaic"]),
+        ],
+        Tab::Filters => &[
+            ("All", &[]),
+            ("Life", &["Fresh", "Vivid", "Sunny", "Golden hour", "Peach", "Rose", "Candy", "Lavender"]),
+            ("Movies", &["Teal orange", "Blockbuster", "Moody", "Forest", "Arctic", "Midnight", "Cyber", "Toxic"]),
+            ("Retro", &["Film", "Faded", "Instant", "Seventies", "Sepia"]),
+            ("Mono", &["Mono", "Noir", "Silver"]),
+        ],
+    }
+}
 
 /// Something from the library.
 #[derive(Clone, PartialEq)]
@@ -119,9 +159,14 @@ impl Gallery {
                         let (edge, wide) = match () {
                             _ if lit(i) => (ACCENT, 2.0),
                             _ if r.hovered() => (Color32::from_gray(150), 1.0),
-                            _ => (Color32::from_gray(60), 1.0),
+                            _ => (Color32::TRANSPARENT, 1.0),
                         };
                         p.rect_stroke(pic, 3.0, Stroke::new(wide, edge), StrokeKind::Inside);
+                        if r.hovered() && !square {
+                            let at = pic.right_bottom() - vec2(12.0, 12.0);
+                            p.circle_filled(at, 8.0, ACCENT);
+                            icons::paint(p, icons::PLUS, at, 8.0, Color32::BLACK);
+                        }
                         if !square {
                             let color = if lit(i) { ACCENT } else { Color32::from_gray(200) };
                             ui.painter_at(rect).text(pos2(rect.left() + 1.0, pic.bottom() + 2.0), Align2::LEFT_TOP, name, FontId::proportional(11.5), color);
@@ -278,24 +323,69 @@ pub fn font_file(fonts: &[(String, String)], name: &str) -> String {
 // ---- the panel ----
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
-        ui.spacing_mut().button_padding = vec2(6.0, 3.0);
-        for (tab, name) in TABS {
-            ui.selectable_value(&mut app.tab, tab, name);
-        }
+    egui::ScrollArea::horizontal().id_salt("tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (tab, name, icon) in TABS {
+                let label = ui.painter().layout_no_wrap(name.into(), FontId::proportional(11.0), Color32::PLACEHOLDER);
+                let (rect, r) = ui.allocate_exact_size(vec2((label.size().x + 8.0).max(43.0), 42.0), Sense::click());
+                let on = app.tab == tab;
+                r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, name));
+                let color = match () {
+                    _ if on => ACCENT,
+                    _ if r.hovered() => Color32::WHITE,
+                    _ => Color32::from_gray(190),
+                };
+                icons::paint(ui.painter(), icon, rect.center_top() + vec2(0.0, 13.0), 17.0, color);
+                ui.painter().galley(pos2(rect.center().x - label.size().x / 2.0, rect.top() + 26.0), label, color);
+                if r.clicked() && !on {
+                    (app.tab, app.group) = (tab, 0);
+                }
+            }
+        });
     });
     ui.separator();
-    if app.tab == Tab::Media {
-        return app.media_list(ui);
-    }
-    let mut g = app.gallery.take().unwrap();
-    let pick = egui::ScrollArea::vertical().id_salt(app.tab as u8).auto_shrink(false).show(ui, |ui| page(app, ui, &mut g)).inner;
-    app.gallery = Some(g);
-    if let Some(p) = pick {
-        app.apply(&p, None, app.playhead);
-    }
+    // Groups on the left, what is in them on the right.
+    let all = ui.available_rect_before_wrap();
+    let split = all.left() + 92.0;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(all.with_max_x(split)), |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        app.group = app.group.min(groups(app.tab).len() - 1);
+        for (i, (name, _)) in groups(app.tab).iter().enumerate() {
+            let (rect, r) = ui.allocate_exact_size(vec2(88.0, 26.0), Sense::click());
+            let on = app.group == i;
+            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, *name));
+            if on || r.hovered() {
+                ui.painter().rect_filled(rect, 4.0, RAISED);
+            }
+            let color = if on { ACCENT } else { Color32::from_gray(200) };
+            ui.painter().text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(12.5), color);
+            if r.clicked() {
+                app.group = i;
+            }
+        }
+    });
+    ui.scope_builder(egui::UiBuilder::new().max_rect(all.with_min_x(split + 8.0)), |ui| {
+        if app.tab == Tab::Media {
+            return app.media_list(ui);
+        }
+        let mut g = app.gallery.take().unwrap();
+        let pick = egui::ScrollArea::vertical().id_salt((app.tab as u8, app.group)).auto_shrink(false).show(ui, |ui| page(app, ui, &mut g)).inner;
+        app.gallery = Some(g);
+        if let Some(p) = pick {
+            app.apply(&p, None, app.playhead);
+        }
+    });
+    ui.advance_cursor_after_rect(all);
+}
+
+/// Only the tiles of the group that is open, and where each was before.
+#[allow(clippy::too_many_arguments)]
+fn grouped(app: &App, g: &mut Gallery, ui: &mut egui::Ui, page: &str, names: &[&str], build: impl FnOnce() -> Vec<Tile>, lit: impl Fn(usize) -> bool, drag: impl Fn(usize) -> Option<Pick>) -> Option<usize> {
+    let only = groups(app.tab)[app.group].1;
+    let shown: Vec<usize> = (0..names.len()).filter(|i| only.is_empty() || only.contains(&names[*i])).collect();
+    let keep = |tiles: Vec<Tile>| tiles.into_iter().enumerate().filter(|(i, _)| shown.contains(i)).map(|t| t.1).collect();
+    g.grid(ui, &format!("{page} {}", app.group), false, || keep(build()), |i| lit(shown[i]), |i| drag(shown[i])).map(|i| shown[i])
 }
 
 fn hint(ui: &mut egui::Ui, text: &str) {
@@ -310,11 +400,6 @@ fn page(app: &mut App, ui: &mut egui::Ui, g: &mut Gallery) -> Option<Pick> {
         Tab::Media => None,
         Tab::Audio => audio(app, ui),
         Tab::Text => {
-            if ui.button("Import captions (SRT)").clicked()
-                && let Some(f) = rfd::FileDialog::new().add_filter("Captions", &["srt"]).pick_file()
-            {
-                app.import_captions(&f);
-            }
             hint(ui, "Click a style to add text, or to restyle the text you selected.");
             let fonts = app.fonts.clone();
             let fonts = fonts.get().map_or(&[][..], |f| f.as_slice());
@@ -322,11 +407,7 @@ fn page(app: &mut App, ui: &mut egui::Ui, g: &mut Gallery) -> Option<Pick> {
             g.grid(ui, &page, false, || text_tiles(fonts), |_| false, |i| Some(Pick::Text(i))).map(Pick::Text)
         }
         Tab::Stickers => {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut app.shapes, false, "Emoji");
-                ui.selectable_value(&mut app.shapes, true, "Shapes and colours");
-            });
-            if app.shapes {
+            if app.group == 1 {
                 let what = |i: usize| if i < presets::SHAPES.len() { Pick::Shape(i) } else { Pick::Fill(i - presets::SHAPES.len()) };
                 g.grid(ui, "shapes", false, fill_tiles, |_| false, |i| Some(what(i))).map(what)
             } else {
@@ -338,51 +419,62 @@ fn page(app: &mut App, ui: &mut egui::Ui, g: &mut Gallery) -> Option<Pick> {
             hint(ui, onto);
             let lit = |i: usize| sel.as_ref().is_some_and(|c| c.look.effects.iter().any(|e| e.kind == EffectKind::ALL[i]));
             let what = |i: usize| Pick::Effect(EffectKind::ALL[i]);
-            g.grid(ui, "effects", false, effect_tiles, lit, |i| Some(what(i))).map(what)
+            let names: Vec<&str> = EffectKind::ALL.iter().map(|k| k.label()).collect();
+            grouped(app, g, ui, "effects", &names, effect_tiles, lit, |i| Some(what(i))).map(what)
         }
         Tab::Transitions => {
             hint(ui, if sel.is_some() { "Click to start the selected clip with one." } else { "Click to put one on the cut nearest the playhead." });
             let what = |i: usize| Pick::Transition(i.checked_sub(1).map(|i| TransitionKind::ALL[i]));
             let now = sel.as_ref().map(|c| c.transition.map(|t| t.kind));
-            let picked = g.grid(ui, "transitions", false, transition_tiles, |i| now.is_some_and(|k| Pick::Transition(k) == what(i)), |i| Some(what(i))).map(what);
+            let names: Vec<&str> = std::iter::once("None").chain(TransitionKind::ALL.iter().map(|k| k.label())).collect();
+            let picked = grouped(app, g, ui, "transitions", &names, transition_tiles, |i| now.is_some_and(|k| Pick::Transition(k) == what(i)), |i| Some(what(i))).map(what);
             ui.add_space(6.0);
-            if ui.add_enabled(now.flatten().is_some(), egui::Button::new("Use this one on every cut")).clicked() {
+            if ui.add_enabled(now.flatten().is_some(), egui::Button::new("Apply to all")).clicked() {
                 app.transition_everywhere(sel.as_ref().unwrap().transition.unwrap());
             }
             picked
+        }
+        Tab::Captions => {
+            hint(ui, "Bring in a caption file. Each line becomes a text you can move and restyle.");
+            if ui.button("Import file (SRT)").clicked()
+                && let Some(f) = rfd::FileDialog::new().add_filter("Captions", &["srt"]).pick_file()
+            {
+                app.import_captions(&f);
+            }
+            None
         }
         Tab::Filters => {
             hint(ui, onto);
             let name = |i: usize| i.checked_sub(1).map(|i| presets::FILTERS[i].0);
             let now = sel.as_ref().map(|c| c.look.filter.as_ref().map(|f| f.name.clone()));
             let lit = |i: usize| now.as_ref().is_some_and(|n| n.as_deref() == name(i));
-            g.grid(ui, "filters", false, filter_tiles, lit, |i| Some(Pick::Filter(name(i)))).map(|i| Pick::Filter(name(i)))
+            let names: Vec<&str> = std::iter::once("None").chain(presets::FILTERS.iter().map(|f| f.0)).collect();
+            grouped(app, g, ui, "filters", &names, filter_tiles, lit, |i| Some(Pick::Filter(name(i)))).map(|i| Pick::Filter(name(i)))
         }
         Tab::Adjust => {
-            hint(ui, "An adjustment layer changes the colours and effects of everything under it, for as long as it lasts.");
-            ui.button("Add adjustment layer").clicked().then_some(Pick::Adjust)
+            hint(ui, "An adjustment layer changes the colors and effects of everything under it, for as long as it lasts.");
+            ui.button("Add adjustment").clicked().then_some(Pick::Adjust)
         }
     }
 }
 
 fn audio(app: &mut App, ui: &mut egui::Ui) -> Option<Pick> {
     let on = app.recorder.is_some();
-    if ui.button(if on { "Stop recording" } else { "Record your voice" }).clicked() {
+    if ui.button(if on { "Stop recording" } else { "Record" }).clicked() {
         app.record();
     }
     hint(ui, if on { "Recording. The timeline plays along." } else { "Recording starts at the playhead." });
-    ui.strong("Sound effects");
     let mut pick = None;
     for (i, (name, len, _)) in sounds::ALL.iter().enumerate() {
         ui.horizontal(|ui| {
             let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width() - 54.0, 24.0), Sense::click_and_drag());
             if r.hovered() {
-                ui.painter().rect_filled(rect, 3.0, Color32::from_gray(44));
+                ui.painter().rect_filled(rect, 3.0, RAISED);
             }
             r.dnd_set_drag_payload(Pick::Sound(i));
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Listen to {name}")));
             ui.painter().text(rect.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(13.0), Color32::from_gray(220));
-            ui.painter().text(rect.right_center() - vec2(6.0, 0.0), Align2::RIGHT_CENTER, format!("{len:.1}s"), FontId::proportional(11.0), Color32::from_gray(130));
+            ui.painter().text(rect.right_center() - vec2(6.0, 0.0), Align2::RIGHT_CENTER, format!("{len:.1}s"), FontId::proportional(11.0), DIM);
             if r.on_hover_text("Click to listen").clicked() {
                 app.listen(i);
             }
@@ -392,4 +484,23 @@ fn audio(app: &mut App, ui: &mut egui::Ui) -> Option<Pick> {
         });
     }
     pick
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn everything_is_in_a_group() {
+        let transitions = TransitionKind::ALL.iter().map(|k| k.label()).collect();
+        let effects = EffectKind::ALL.iter().map(|k| k.label()).collect();
+        let filters = presets::FILTERS.iter().map(|f| f.0).collect();
+        for (tab, names) in [(Tab::Transitions, transitions), (Tab::Effects, effects), (Tab::Filters, filters)] as [(Tab, Vec<&str>); 3] {
+            let mut listed: Vec<&str> = groups(tab).iter().flat_map(|g| g.1).copied().collect();
+            let mut names = names;
+            listed.sort_unstable();
+            names.sort_unstable();
+            assert_eq!(listed, names);
+        }
+    }
 }

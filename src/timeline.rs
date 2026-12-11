@@ -1,6 +1,7 @@
 //! The timeline: drawing it, and dragging things around on it.
-use crate::app::{ACCENT, App, WHOLE, clock};
+use crate::app::{ACCENT, App, DIM, RAISED, WHOLE, clock};
 use crate::audio::PEAKS;
+use crate::icons::{self, Icon};
 use crate::library::{Pick, Tab};
 use crate::model::*;
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -79,27 +80,24 @@ fn order(p: &Project) -> Vec<usize> {
     of(TrackKind::Video).rev().chain(of(TrackKind::Audio)).collect()
 }
 fn height(t: &Track) -> f32 {
-    if t.kind == TrackKind::Video { 50.0 } else { 42.0 }
+    // Tracks with no pictures to show are low.
+    let plain = !t.clips.is_empty() && !t.clips.iter().any(|c| matches!(c.source, Source::Media(_)));
+    match t.kind {
+        TrackKind::Video if plain => 30.0,
+        TrackKind::Video => 58.0,
+        TrackKind::Audio => 44.0,
+    }
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let all = ui.available_rect_before_wrap();
     ui.advance_cursor_after_rect(all);
-    let order = order(&app.project);
     let lanes = Rect::from_min_max(all.min + vec2(HEADER, RULER), all.max);
     app.view.lanes = lanes;
-    let tall: f32 = order.iter().map(|&i| height(&app.project.tracks[i]) + 2.0).sum();
+    let tall: f32 = app.project.tracks.iter().map(|t| height(t) + 2.0).sum();
     app.view.scroll_y = app.view.scroll_y.clamp(0.0, (tall + 30.0 - lanes.height()).max(0.0));
 
-    // Where each track goes.
-    let mut y = lanes.top() - app.view.scroll_y;
-    let mut rows = vec![];
-    for &i in &order {
-        let h = height(&app.project.tracks[i]);
-        rows.push((i, y, h));
-        y += h + 2.0;
-    }
-
+    let rows = rows_of(app);
     let area = Rect::from_min_max(pos2(lanes.left(), all.top()), all.max);
     let r = ui.interact(area, ui.scope_id().with("lanes"), Sense::click_and_drag());
     wheel(app, ui, &r, lanes);
@@ -112,9 +110,23 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     app.view.left = app.view.left.max(0.0);
     interact(app, ui, &r, lanes, &rows);
-    drop_media(app, &r, &rows);
+    // That can make tracks come and go.
+    drop_media(app, &r, &rows_of(app));
+    let rows = rows_of(app);
     draw(app, ui, all, lanes, &rows);
-    headers(app, ui, all, lanes, &rows, y);
+    let bottom = rows.last().map_or(lanes.top(), |r| r.1 + r.2 + 2.0);
+    headers(app, ui, all, lanes, &rows, bottom);
+}
+
+/// Where each track goes: its index, top and height.
+fn rows_of(app: &App) -> Vec<(usize, f32, f32)> {
+    let mut y = app.view.lanes.top() - app.view.scroll_y;
+    let one = |i: usize| {
+        let h = height(&app.project.tracks[i]);
+        y += h + 2.0;
+        (i, y - h - 2.0, h)
+    };
+    order(&app.project).into_iter().map(one).collect()
 }
 
 fn to_x(app: &App, t: f64) -> f32 {
@@ -255,6 +267,8 @@ fn interact(app: &mut App, ui: &egui::Ui, r: &egui::Response, lanes: Rect, rows:
         }
         if !r.drag_stopped() && ui.input(|i| i.pointer.primary_down()) {
             app.view.drag = Some(d);
+        } else if d.what == What::Move && app.project != d.before {
+            app.project.tidy();
         }
     }
 }
@@ -375,8 +389,18 @@ fn drag(app: &mut App, d: &mut Drag, pos: Pos2, rows: &[(usize, f32, f32)], free
             d.snapped = snap(app, t, &[id]).filter(|_| !free);
             let next = d.before.tracks[ti].clips.get(ci + 1).map_or(f64::INFINITY, |n| n.start);
             let f = app.project.frame();
+            let magnetic = d.before.is_magnetic(ti);
+            let next = if magnetic { f64::INFINITY } else { next };
             let e = app.project.snap(d.snapped.unwrap_or(t)).min(next).min(c.start + d.before.max_dur(c)).max(c.start + f);
-            app.project.clip_mut(id).unwrap().dur = e - c.start;
+            let (start, dur) = (c.start, e - c.start);
+            if magnetic {
+                let mut p = d.before.clone();
+                p.clip_mut(id).unwrap().dur = dur;
+                p.close_gaps(&d.before);
+                app.project.tracks = p.tracks;
+            } else if let Some(c) = app.project.clip_mut(id) {
+                (c.start, c.dur) = (start, dur);
+            }
         }
         What::Key(id, from) => {
             let Some(mut c) = d.before.clip(id).cloned() else { return };
@@ -399,6 +423,31 @@ fn move_clips(app: &mut App, d: &mut Drag, t: f64, pos: Pos2, rows: &[(usize, f3
     let moving: Vec<(usize, Clip)> =
         d.before.tracks.iter().enumerate().flat_map(|(i, tr)| tr.clips.iter().filter(|c| ids.contains(&c.id) && !tr.locked).map(move |c| (i, c.clone()))).collect();
     let Some(first) = moving.iter().map(|m| m.1.start).reduce(f64::min) else { return };
+    let kind = d.before.tracks[moving[0].0].kind;
+    // Above or below everything is a new track.
+    let fresh = d.before.tracks.len();
+    let mut rows = rows.to_vec();
+    if !rows.iter().any(|r| r.0 == fresh) && moving.iter().all(|m| d.before.tracks[m.0].kind == kind) {
+        match kind {
+            TrackKind::Video if pos.y < rows[0].1 => rows.insert(0, (fresh, rows[0].1 - 2000.0, 1998.0)),
+            TrackKind::Audio if rows.last().is_some_and(|r| pos.y > r.1 + r.2 + 2.0) => rows.push((fresh, pos.y - 1.0, 2000.0)),
+            _ => {}
+        }
+    }
+    let rows = &rows[..];
+    // On the main track, others make room.
+    if let [(from, c)] = &moving[..]
+        && row_at(rows, pos.y) == Some(0)
+        && d.before.is_magnetic(0)
+        && kind == TrackKind::Video
+    {
+        let mut p = d.before.clone();
+        p.tracks[*from].clips.retain(|x| x.id != c.id);
+        p.slip_in(c.clone(), t);
+        app.project.tracks = p.tracks;
+        d.snapped = None;
+        return;
+    }
     let mut by = t - d.from;
     if !free {
         // Whichever edge is closest to something wins.
@@ -412,18 +461,26 @@ fn move_clips(app: &mut App, d: &mut Drag, t: f64, pos: Pos2, rows: &[(usize, f3
     let by = app.project.snap(by).max(-first);
     // How many rows up or down, among tracks of the same kind.
     let rank = |i: usize| rows.iter().position(|r| r.0 == i).unwrap_or(0) as isize;
-    let target = row_at(rows, pos.y).unwrap_or(d.lane);
+    let target = row_at(rows, pos.y).unwrap_or(match kind {
+        TrackKind::Video if pos.y < rows[0].1 => rows[0].0,
+        TrackKind::Audio if pos.y > rows[rows.len() - 1].1 => rows[rows.len() - 1].0,
+        _ => d.lane,
+    });
     let shift = rank(target) - rank(d.lane);
     for shift in [shift, 0] {
         let mut p = d.before.clone();
+        if rows.iter().any(|r| r.0 == fresh) {
+            p.tracks.push(Track::new(kind));
+        }
         p.tracks.iter_mut().for_each(|tr| tr.clips.retain(|c| !moving.iter().any(|m| m.1.id == c.id)));
+        let kind_of = |i: usize| d.before.tracks[i].kind;
         let fits = moving.iter().all(|(i, c)| {
             let Ok(to) = usize::try_from(rank(*i) + shift) else { return false };
             let Some(&(to, ..)) = rows.get(to) else { return false };
             let mut c = c.clone();
             c.start = (c.start + by).max(0.0);
             let tr = &mut p.tracks[to];
-            let ok = tr.kind == d.before.tracks[*i].kind && !tr.locked && tr.is_free(c.start, c.end(), None);
+            let ok = tr.kind == kind_of(*i) && !tr.locked && tr.is_free(c.start, c.end(), None);
             tr.insert(c);
             ok
         });
@@ -470,7 +527,7 @@ fn draw(app: &App, ui: &egui::Ui, all: Rect, lanes: Rect, rows: &[(usize, f32, f
     ruler(app, &p, all, lanes);
     let lp = ui.painter_at(lanes);
     for &(i, top, h) in rows {
-        lp.rect_filled(Rect::from_min_size(pos2(lanes.left(), top), vec2(lanes.width(), h)), 0.0, Color32::from_gray(21));
+        lp.rect_filled(Rect::from_min_size(pos2(lanes.left(), top), vec2(lanes.width(), h)), 3.0, Color32::from_rgb(34, 34, 38));
         let tr = &app.project.tracks[i];
         for c in &tr.clips {
             let rect = Rect::from_min_max(pos2(to_x(app, c.start), top), pos2(to_x(app, c.end()), top + h));
@@ -524,11 +581,11 @@ fn clip(app: &App, ui: &egui::Ui, lanes: Rect, rect: Rect, tr: &Track, c: &Clip)
     let media = app.project.media_of(c);
     let dim = if tr.hidden || tr.muted && tr.kind == TrackKind::Audio { 0.45 } else { 1.0 };
     let fill = match (&c.source, tr.kind) {
-        (Source::Text(_), _) => Color32::from_rgb(0x6B, 0x55, 0x23),
-        (Source::Sticker(_) | Source::Fill(_), _) => Color32::from_rgb(0x66, 0x3A, 0x50),
-        (Source::Adjust, _) => Color32::from_rgb(0x4A, 0x3F, 0x70),
-        (_, TrackKind::Video) => Color32::from_rgb(0x2B, 0x4A, 0x55),
-        (_, TrackKind::Audio) => Color32::from_rgb(0x2A, 0x50, 0x3A),
+        (Source::Text(_), _) => Color32::from_rgb(0x8E, 0x4B, 0x33),
+        (Source::Sticker(_) | Source::Fill(_), _) => Color32::from_rgb(0x9A, 0x6A, 0x24),
+        (Source::Adjust, _) => Color32::from_rgb(0x5B, 0x43, 0x8F),
+        (_, TrackKind::Video) => Color32::from_rgb(0x17, 0x4A, 0x52),
+        (_, TrackKind::Audio) => Color32::from_rgb(0x12, 0x35, 0x5C),
     };
     let seen = rect.intersect(lanes);
     let p = ui.painter_at(seen.expand(1.0).intersect(lanes));
@@ -560,7 +617,7 @@ fn clip(app: &App, ui: &egui::Ui, lanes: Rect, rect: Rect, tr: &Track, c: &Clip)
             let b = (b.max(0.0).ceil() as usize).clamp(a, s.peaks.len());
             let v = s.peaks[a..b].iter().copied().max().unwrap_or(0) as f32 / 255.0;
             let v = v * c.volume.at(to_t(app, x) - c.start) as f32;
-            let col = Color32::from_rgba_unmultiplied(170, 220, 190, 150).gamma_multiply(dim);
+            let col = if tr.kind == TrackKind::Audio { Color32::from_rgb(72, 150, 232) } else { Color32::from_rgba_unmultiplied(120, 220, 230, 170) }.gamma_multiply(dim);
             p.vline(x, rect.bottom() - 1.0 - (v.min(1.0) * room).max(0.5)..=rect.bottom() - 1.0, Stroke::new(1.4, col));
             x += 2.0;
         }
@@ -619,7 +676,7 @@ fn clip(app: &App, ui: &egui::Ui, lanes: Rect, rect: Rect, tr: &Track, c: &Clip)
     };
     p.text(pos2(seen.left().max(rect.left()) + 5.0, rect.top() + 1.0), Align2::LEFT_TOP, name, FontId::proportional(11.0), Color32::from_gray(230));
     if app.selection.contains(&c.id) {
-        p.rect_stroke(rect, 3.0, Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+        p.rect_stroke(rect, 3.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
     } else {
         p.rect_stroke(rect, 3.0, Stroke::new(1.0, Color32::from_black_alpha(140)), StrokeKind::Inside);
     }
@@ -635,22 +692,31 @@ fn headers(app: &mut App, ui: &mut egui::Ui, all: Rect, lanes: Rect, rows: &[(us
     for (n, &(i, top, h)) in rows.iter().enumerate() {
         let tr = &mut app.project.tracks[i];
         let rect = Rect::from_min_size(pos2(all.left(), top), vec2(column.width(), h));
-        inner.painter().rect_filled(rect, 0.0, Color32::from_gray(33));
+        inner.painter().rect_filled(rect, 3.0, Color32::from_rgb(34, 34, 38));
         let name = if tr.kind == TrackKind::Video { format!("Video {}", videos - n) } else { format!("Audio {}", n + 1 - videos) };
-        let r = inner.interact(rect, inner.scope_id().with(("head", i)), Sense::click());
-        inner.painter().text(rect.min + vec2(6.0, 4.0), Align2::LEFT_TOP, name, FontId::proportional(12.0), Color32::from_gray(200));
-        let buttons = Rect::from_min_max(rect.min + vec2(4.0, h - 23.0), rect.max - vec2(0.0, 3.0));
-        inner.scope_builder(egui::UiBuilder::new().max_rect(buttons).id_salt(i), |ui| {
-            ui.spacing_mut().button_padding = vec2(4.0, 1.0);
-            ui.spacing_mut().item_spacing.x = 3.0;
-            ui.horizontal(|ui| {
-                ui.toggle_value(&mut tr.muted, "M").on_hover_text("Mute");
-                if tr.kind == TrackKind::Video {
-                    ui.toggle_value(&mut tr.hidden, "H").on_hover_text("Hide");
-                }
-                ui.toggle_value(&mut tr.locked, "L").on_hover_text("Lock");
-            });
-        });
+        let r = inner.interact(rect, inner.scope_id().with(("head", i)), Sense::click()).on_hover_text(name);
+        let mut toggles: Vec<(Icon, &str, &mut bool)> = vec![(icons::LOCK, "Lock track", &mut tr.locked)];
+        if tr.kind == TrackKind::Video {
+            toggles.push((icons::EYE, "Hide track", &mut tr.hidden));
+        }
+        toggles.push((icons::SPEAKER, "Mute track", &mut tr.muted));
+        let left = rect.center().x - (toggles.len() as f32 - 1.0) * 13.0;
+        for (k, (icon, what, on)) in toggles.into_iter().enumerate() {
+            let at = pos2(left + k as f32 * 26.0, rect.center().y);
+            let b = inner.interact(Rect::from_center_size(at, vec2(24.0, 22.0)), inner.scope_id().with(("toggle", i, k)), Sense::click());
+            b.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, what));
+            if b.hovered() {
+                inner.painter().rect_filled(b.rect, 4.0, RAISED);
+            }
+            icons::paint(inner.painter(), icon, at, 14.0, if *on { ACCENT } else { DIM });
+            // Off is crossed out.
+            if *on && k > 0 {
+                inner.painter().line_segment([at + vec2(-7.0, 7.0), at + vec2(7.0, -7.0)], Stroke::new(1.5, ACCENT));
+            }
+            if b.on_hover_text(what).clicked() {
+                *on = !*on;
+            }
+        }
         let last = if tr.kind == TrackKind::Video { videos } else { sounds } == 1;
         r.context_menu(|ui| {
             let b = ui.add_enabled(tr.clips.is_empty() && !last, egui::Button::new("Remove track"));
@@ -662,7 +728,7 @@ fn headers(app: &mut App, ui: &mut egui::Ui, all: Rect, lanes: Rect, rows: &[(us
     let more = Rect::from_min_size(pos2(all.left() + 4.0, bottom + 3.0), vec2(column.width() - 8.0, 22.0));
     inner.scope_builder(egui::UiBuilder::new().max_rect(more), |ui| {
         ui.horizontal(|ui| {
-            ui.menu_button("Add track", |ui| {
+            ui.menu_button("+ Track", |ui| {
                 if ui.button("Video").clicked() {
                     app.project.tracks.push(Track::new(TrackKind::Video));
                 }

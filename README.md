@@ -6,7 +6,8 @@ A small, fast video editor in Rust. One 11 MB program, no account, no cloud, no 
 
 ## What it does
 
-- **CapCut projects:** File, Open from CapCut. Cuts, keyframes, text, speed, crops and colours come along; what does not is listed
+- **Familiar:** the panels, names and shortcuts are where CapCut users expect them, magnetic main track included
+- **CapCut projects:** on the start screen, or Menu, Open from CapCut. Cuts, keyframes, text, speed, crops and colours come along; what does not is listed
 - **Cutting:** as many tracks as you like, split, trim, ripple delete, snapping, freeze frame, reverse, swap a clip's file, copy a clip's look, undo
 - **Effects:** 33 of them, from glitch and VHS to light leaks and kaleidoscope, up to four on a clip
 - **Filters:** 24 looks, sliders for everything from exposure to hue, curves, and one colour at a time
@@ -31,7 +32,7 @@ cargo run --release
 ```
 
 Drop files on the window, double-click one to put it on the timeline, and press Space.
-With nothing selected, the panel on the right lists the shortcuts.
+The keyboard button at the top lists the shortcuts.
 
 To export without opening the window:
 
