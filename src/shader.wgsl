@@ -1,22 +1,29 @@
 // Draws one layer: a textured quad with colour work, in premultiplied alpha.
 struct Layer {
     axes: vec4f,      // where the quad's x and y edges point, in clip space
-    place: vec4f,     // centre xy, opacity, reveal
+    place: vec4f,     // centre xy, opacity, how much is revealed
     tone: vec4f,      // brightness, contrast, saturation, temperature
     fx: vec4f,        // vignette, blur, rgb split, grain
     key: vec4f,       // chroma key colour, on/off
-    edge: vec4f,      // key tolerance, key softness, corner, time
+    edge: vec4f,      // key tolerance, key softness, corner, time for the grain
     crop: vec4f,      // left, top, right, bottom
     shape: vec4f,     // flip x, flip y, width / height, 1 for NV12
     mask: vec4f,      // centre xy, size
     mask_how: vec4f,  // shape (0 for none), turn, feather, inverted
+    tone2: vec4f,     // tint, hue, highlights, shadows
+    tone3: vec4f,     // sharpen, fade, flash, seconds since the clip started
+    how: vec4f,       // reveal shape, mosaic, glitch, canvas width / height
+    filt_a: vec4f,    // filter: contrast, saturation, temperature, tint
+    filt_b: vec4f,    // filter: shadow colour, fade
+    filt_c: vec4f,    // filter: highlight colour, amount
+    list: array<vec4f, 4>, // effects: kind (0 for none), amount, seconds
 };
 @group(0) @binding(0) var<uniform> L: Layer;
-@group(0) @binding(1) var tex: texture_2d<f32>;
-@group(0) @binding(2) var samp: sampler;
-@group(0) @binding(3) var tex_uv: texture_2d<f32>;
+@group(1) @binding(0) var tex: texture_2d<f32>;
+@group(1) @binding(1) var samp: sampler;
+@group(1) @binding(2) var tex_uv: texture_2d<f32>;
 
-struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) screen: f32 };
+struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) screen: vec2f };
 
 @vertex fn vs(@builtin(vertex_index) i: u32) -> V {
     let uv = vec2f(f32(i & 1u), f32(i >> 1u));
@@ -25,9 +32,16 @@ struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) s
     var v: V;
     v.pos = vec4f(p, 0.0, 1.0);
     v.uv = uv;
-    v.screen = p.x * 0.5 + 0.5;
+    v.screen = vec2f(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
     return v;
 }
+
+const TAU = 6.2831853;
+
+// Set by the effects before the picture is read.
+var<private> split: f32;
+var<private> soft: f32;
+var<private> rush: f32;
 
 fn pick(uv: vec2f) -> vec4f {
     let c = textureSampleLevel(tex, samp, uv, 0.0);
@@ -40,23 +54,24 @@ fn pick(uv: vec2f) -> vec4f {
 }
 
 fn grab(uv: vec2f) -> vec4f {
-    let s = L.fx.z * 0.02;
     let c = pick(uv);
-    if s == 0.0 { return c; }
-    let r = pick(uv + vec2f(s, 0.0));
-    let b = pick(uv - vec2f(s, 0.0));
+    if split == 0.0 { return c; }
+    let r = pick(uv + vec2f(split, 0.0));
+    let b = pick(uv - vec2f(split, 0.0));
     return vec4f(r.r, c.g, b.b, max(c.a, max(r.a, b.a)));
 }
 
 fn blurred(uv: vec2f) -> vec4f {
-    if L.fx.y <= 0.0 { return grab(uv); }
-    // Points on a sunflower spiral cover a disc evenly.
+    if soft <= 0.0 && rush <= 0.0 { return grab(uv); }
+    // Points on a sunflower spiral cover a disc evenly. A rush goes towards the middle instead.
     var sum = vec4f(0.0);
     let n = 48;
     for (var i = 0; i < n; i++) {
-        let r = sqrt((f32(i) + 0.5) / f32(n)) * L.fx.y * 0.05;
+        let k = (f32(i) + 0.5) / f32(n);
+        let r = sqrt(k) * soft * 0.05;
         let a = f32(i) * 2.399963;
-        let c = grab(uv + vec2f(cos(a), sin(a) * L.shape.z) * r);
+        let at = uv + vec2f(cos(a), sin(a) * L.shape.z) * r;
+        let c = grab(at - (at - 0.5) * k * rush * 0.35);
         sum += vec4f(c.rgb * c.a, c.a);
     }
     sum /= f32(n);
@@ -73,16 +88,39 @@ fn noise(p: vec2u, t: u32) -> f32 {
     h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
     return f32((h >> 22u) ^ h) / 4294967295.0;
 }
+fn chance(x: f32, y: f32) -> f32 {
+    return noise(vec2u(vec2i(i32(floor(x)) + 4096, i32(floor(y)) + 4096)), 7u);
+}
+// Changes smoothly from one random value to the next, from -1 to 1.
+fn wander(x: f32) -> f32 {
+    let f = fract(x);
+    return mix(chance(x, 3.0), chance(x + 1.0, 3.0), f * f * (3.0 - 2.0 * f)) * 2.0 - 1.0;
+}
+
+fn turned(d: vec2f, a: f32) -> vec2f {
+    return vec2f(d.x * cos(a) - d.y * sin(a), d.x * sin(a) + d.y * cos(a));
+}
+
+// Pushes whole strips of the picture sideways.
+fn torn(uv: vec2f, a: f32, t: f32) -> vec2f {
+    let beat = floor(t * 14.0);
+    let strip = floor(uv.y * (6.0 + 18.0 * chance(beat, 9.0)));
+    let hit = step(1.0 - 0.45 * a, chance(strip, beat));
+    return vec2f(uv.x + (chance(strip + 31.0, beat) - 0.5) * 0.35 * a * hit, uv.y);
+}
+
+fn squares(uv: vec2f, a: f32) -> vec2f {
+    let across = mix(160.0, 14.0, sqrt(clamp(a, 0.0, 1.0)));
+    let grid = vec2f(across, max(across / L.shape.z, 1.0));
+    return (floor(uv * grid) + 0.5) / grid;
+}
 
 // How much of the picture the mask leaves at `uv`.
 fn masked(uv: vec2f) -> f32 {
     let shape = L.mask_how.x;
     if shape < 0.5 { return 1.0; }
     let wide = vec2f(L.shape.z, 1.0);
-    var d = (uv - 0.5 - L.mask.xy) * wide;
-    let s = sin(-L.mask_how.y);
-    let c = cos(-L.mask_how.y);
-    d = vec2f(d.x * c - d.y * s, d.x * s + d.y * c);
+    let d = turned((uv - 0.5 - L.mask.xy) * wide, -L.mask_how.y);
     let half = max(L.mask.zw * wide * 0.5, vec2f(0.0001));
     var dist = d.y;
     if shape < 1.5 {
@@ -91,15 +129,219 @@ fn masked(uv: vec2f) -> f32 {
         let e = abs(d) - half;
         dist = max(e.x, e.y);
     }
-    let soft = L.mask_how.z * 0.5 + 0.001;
-    let shown = 1.0 - smoothstep(-soft, soft, dist);
+    let edge = L.mask_how.z * 0.5 + 0.001;
+    let shown = 1.0 - smoothstep(-edge, edge, dist);
     return mix(shown, 1.0 - shown, L.mask_how.w);
+}
+
+// How much of the canvas has been uncovered at `s`.
+fn revealed(s: vec2f) -> f32 {
+    let a = L.place.w;
+    if a >= 1.0 { return 1.0; }
+    let d = s - 0.5;
+    var x = s.x;
+    switch u32(L.how.x) {
+        case 1u: { x = 1.0 - s.y; }
+        case 2u: { x = (s.x + s.y) * 0.5; }
+        case 3u: { let wide = vec2f(L.how.w, 1.0); x = length(d * wide) / (0.5 * length(wide)); }
+        case 4u: { x = fract(atan2(d.x, -d.y) / TAU + 1.0); }
+        case 5u: { x = fract(s.x * 8.0); }
+        case 6u: { x = abs(d.x) * 2.0; }
+        default: {}
+    }
+    return 1.0 - smoothstep(a - 0.004, a + 0.004, x);
+}
+
+// Where to read the picture, after everything that bends it.
+fn bent(start: vec2f) -> vec2f {
+    var uv = start;
+    let wide = vec2f(L.shape.z, 1.0);
+    split = L.fx.z * 0.02;
+    soft = L.fx.y;
+    rush = 0.0;
+    if L.how.y > 0.0 { uv = squares(uv, L.how.y); }
+    if L.how.z > 0.0 {
+        uv = torn(uv, L.how.z, L.tone3.w);
+        split += 0.02 * L.how.z;
+    }
+    for (var i = 0; i < 4; i++) {
+        let a = L.list[i].y;
+        let t = L.list[i].z;
+        let d = (uv - 0.5) * wide;
+        let r = length(d);
+        switch u32(L.list[i].x) {
+            case 1u: {
+                uv = (uv - 0.5) / (1.0 + a * 0.1) + 0.5 + vec2f(wander(t * 9.0), wander(t * 9.0 + 50.0)) * a * 0.04;
+            }
+            case 2u: { uv = (uv - 0.5) / (1.0 + a * 0.35 * exp(-4.0 * fract(t * 2.0))) + 0.5; }
+            case 3u: { uv.x += sin(uv.y * 18.0 + t * 4.0) * a * 0.03; }
+            case 4u: { uv += d / max(r, 0.001) * sin(r * 40.0 - t * 8.0) * a * 0.02; }
+            case 5u: { uv = turned(d, a * 4.0 * sin(t) * smoothstep(0.7, 0.0, r)) / wide + 0.5; }
+            case 6u: { uv = d * mix(1.0, 0.45 + r * r * 0.9, a) / wide + 0.5; }
+            case 7u: { uv.x = min(uv.x, 1.0 - uv.x) + 0.25 * (1.0 - a); }
+            case 8u: {
+                let part = TAU / 6.0;
+                let angle = abs(fract(atan2(d.y, d.x) / part + 0.5) - 0.5) * part + t * 0.4;
+                let at = vec2f(cos(angle), sin(angle)) * r / wide * (0.6 + a * 0.8) + 0.5;
+                uv = 1.0 - abs(fract(at * 0.5) * 2.0 - 1.0);
+            }
+            case 9u: { uv = fract(uv * (1.0 + round(a * 2.0))); }
+            case 10u: { uv = squares(uv, a); }
+            case 11u: {
+                let on = a * step(0.35, chance(t * 5.0, 2.0));
+                uv = torn(uv, on, t);
+                split += on * 0.015;
+            }
+            case 12u: {
+                let line = floor(uv.y * 240.0);
+                uv.x += (chance(line, t * 24.0) - 0.5) * 0.008 * a;
+                let band = smoothstep(0.06, 0.0, abs(uv.y - fract(t * 0.23)));
+                uv.x += band * (chance(line, t * 30.0 + 5.0) - 0.5) * 0.12 * a;
+                split += 0.006 * a;
+            }
+            case 13u: { uv.y = fract(uv.y + t * a); }
+            case 14u: { split += a * 0.03 * (0.6 + 0.4 * sin(t * 5.0)); }
+            case 15u: { rush += a * (0.6 + 0.4 * sin(t * 3.0)); }
+            default: {}
+        }
+    }
+    return uv;
+}
+
+// How different the picture is from its neighbours.
+fn outline(uv: vec2f) -> f32 {
+    let o = vec2f(1.0 / L.shape.z, 1.0) * 0.003;
+    let x = luma(pick(uv + vec2f(o.x, 0.0)).rgb) - luma(pick(uv - vec2f(o.x, 0.0)).rgb);
+    let y = luma(pick(uv + vec2f(0.0, o.y)).rgb) - luma(pick(uv - vec2f(0.0, o.y)).rgb);
+    return length(vec2f(x, y));
+}
+
+fn bloom(uv: vec2f) -> vec3f {
+    var sum = vec3f(0.0);
+    for (var i = 0; i < 32; i++) {
+        let a = f32(i) * 2.399963;
+        let r = sqrt((f32(i) + 0.5) / 32.0) * 0.06;
+        sum += max(pick(uv + vec2f(cos(a) / L.shape.z, sin(a)) * r).rgb - 0.35, vec3f(0.0));
+    }
+    return sum / 32.0;
+}
+
+fn flakes(uv: vec2f, t: f32, fall: f32, sway: f32, size: f32) -> f32 {
+    var sum = 0.0;
+    for (var k = 0; k < 3; k++) {
+        let z = 7.0 + f32(k) * 6.0;
+        var p = uv * vec2f(L.shape.z, 1.0) * z;
+        p.y -= t * fall * (2.0 + f32(k));
+        p.x += sin(t + p.y * 0.6) * sway + f32(k) * 17.0;
+        let cell = floor(p);
+        let spot = vec2f(chance(cell.x, cell.y), chance(cell.x + 91.0, cell.y));
+        sum += smoothstep(size, size * 0.3, length(fract(p) - 0.2 - spot * 0.6));
+    }
+    return sum;
+}
+
+fn hue_turned(c: vec3f, a: f32) -> vec3f {
+    // Around the grey axis.
+    let k = vec3f(0.57735);
+    return c * cos(a) + cross(k, c) * sin(a) + k * dot(k, c) * (1.0 - cos(a));
+}
+fn rainbow(x: f32) -> vec3f { return 0.5 + 0.5 * cos(TAU * (x + vec3f(0.0, 0.33, 0.67))); }
+
+// What the effects do to the colours. `uv` is on the layer, `at` is where the picture was read.
+fn touched(start: vec3f, uv: vec2f, at: vec2f) -> vec3f {
+    var c = start;
+    let wide = vec2f(L.shape.z, 1.0);
+    for (var i = 0; i < 4; i++) {
+        let a = L.list[i].y;
+        let t = L.list[i].z;
+        switch u32(L.list[i].x) {
+            case 12u: {
+                c = mix(vec3f(luma(c)), c, 1.0 - 0.3 * a);
+                c += (chance(uv.x * 400.0, uv.y * 240.0 + floor(t * 24.0) * 17.0) - 0.5) * 0.18 * a;
+                c *= 1.0 - 0.18 * a * step(0.5, fract(uv.y * 240.0));
+            }
+            case 16u: { c += bloom(at) * a * 2.2; }
+            case 17u: { c = mix(c, rainbow(uv.x * 0.6 + uv.y * 0.4 + t * 0.3) * min(outline(at) * 5.0, 1.5), a); }
+            case 18u: { c = mix(c, vec3f(1.0 - smoothstep(0.04, 0.3, outline(at))) * (0.85 + 0.15 * luma(c)), a); }
+            case 19u: { c = mix(c, 1.0 - c, a); }
+            case 20u: { let n = mix(12.0, 2.5, a); c = floor(c * n + 0.5) / n; }
+            case 21u: {
+                let g = turned(uv * wide, 0.5) * 70.0;
+                let ink = step(length(fract(g) - 0.5), sqrt(1.0 - clamp(luma(c), 0.0, 1.0)) * 0.68);
+                c = mix(c, mix(c * 0.4 + 0.6, c * 0.55, ink), a);
+            }
+            case 22u: {
+                c *= 1.0 - 0.4 * a * (0.5 + 0.5 * sin(uv.y * 1300.0));
+                c *= 1.0 + 0.25 * a * cos(TAU * (uv.x * 320.0 + vec3f(0.0, 0.33, 0.67)));
+                c *= 1.0 - 0.06 * a * sin(t * 50.0);
+            }
+            case 23u: {
+                let beat = floor(t * 14.0);
+                c = mix(c, luma(c) * vec3f(1.08, 0.98, 0.8), 0.7 * a);
+                c *= 1.0 - 0.18 * a * chance(beat, 1.0);
+                c += 0.3 * a * step(abs(uv.x - chance(beat, 4.0)), 0.0012) * step(0.4, chance(beat, 5.0));
+                c -= 0.6 * a * step(0.9975, chance(uv.x * 130.0 * L.shape.z, uv.y * 130.0 + beat * 13.0));
+            }
+            case 24u: {
+                let one = vec2f(0.5 + 0.6 * sin(t * 0.7), 0.1 + 0.2 * cos(t * 0.9));
+                let two = vec2f(0.9 + 0.2 * cos(t * 0.5), 0.6 + 0.4 * sin(t * 0.6));
+                let light = vec3f(1.0, 0.45, 0.12) * smoothstep(0.75, 0.0, distance(uv, one))
+                    + vec3f(1.0, 0.15, 0.35) * smoothstep(0.6, 0.0, distance(uv, two)) * 0.8;
+                c = 1.0 - (1.0 - c) * (1.0 - clamp(light * a, vec3f(0.0), vec3f(1.0)));
+            }
+            case 25u: { c = mix(c, vec3f(1.0), a * exp(-6.0 * fract(t * 2.0))); }
+            case 26u: { c = mix(c, hue_turned(c, t * 2.0), a); }
+            case 27u: {
+                let grain = chance(uv.x * 500.0, uv.y * 300.0 + floor(t * 24.0) * 11.0) * 0.2;
+                let ring = smoothstep(0.75, 0.35, length((uv - 0.5) * wide * 0.8));
+                c = mix(c, vec3f(0.1, 1.0, 0.2) * (luma(c) * 1.3 + grain) * ring, a);
+            }
+            case 28u: {
+                let l = clamp(luma(c), 0.0, 1.0);
+                let hot = clamp(vec3f(l * 3.0 - 0.8, abs(l - 0.5) * -2.4 + 1.2, 0.9 - l * 2.0 + max(l - 0.8, 0.0) * 6.0), vec3f(0.0), vec3f(1.0));
+                c = mix(c, hot, a);
+            }
+            case 29u: { c += min(flakes(uv, t, 1.0, 0.4, 0.16), 1.0) * a; }
+            case 30u: {
+                var p = vec2f(uv.x * L.shape.z * 45.0 + uv.y * 5.0, uv.y * 3.0);
+                p.y -= t * 5.0 + chance(p.x, 8.0) * 40.0;
+                c = mix(c, vec3f(0.8, 0.88, 1.0), step(0.75, chance(p.x, p.y)) * smoothstep(0.35, 0.0, abs(fract(p.x) - 0.5)) * 0.5 * a);
+                c *= 1.0 - 0.15 * a;
+            }
+            case 31u: {
+                let g = uv * wide * 9.0;
+                let cell = floor(g);
+                let spot = fract(g) - vec2f(0.25 + 0.5 * chance(cell.x, cell.y), 0.25 + 0.5 * chance(cell.x, cell.y + 60.0));
+                let blink = pow(max(sin(t * 4.0 + chance(cell.x + 9.0, cell.y) * 40.0), 0.0), 4.0);
+                let star = 0.012 / (abs(spot.x * spot.y) * 40.0 + 0.012) * smoothstep(0.3, 0.0, length(spot));
+                c += vec3f(1.0, 0.95, 0.8) * star * blink * a * 1.5 * step(0.4, chance(cell.x, cell.y + 30.0));
+            }
+            case 32u: { c *= step(abs(uv.y - 0.5), 0.5 - 0.16 * a); }
+            case 33u: {
+                let middle = vec2f(0.5 + 0.25 * sin(t), 0.5 + 0.12 * cos(t * 1.3));
+                c *= mix(1.0, smoothstep(0.5, 0.2, length((uv - middle) * wide)), a);
+            }
+            default: {}
+        }
+    }
+    return c;
+}
+
+// The ready-made filter.
+fn graded(c: vec3f) -> vec3f {
+    if L.filt_c.w <= 0.0 { return c; }
+    var x = (c - 0.5) * (1.0 + L.filt_a.x) + 0.5;
+    x = mix(vec3f(luma(x)), x, 1.0 + L.filt_a.y);
+    x += vec3f(0.12, 0.0, -0.12) * L.filt_a.z + vec3f(0.05, -0.07, 0.05) * L.filt_a.w;
+    let l = clamp(luma(x), 0.0, 1.0);
+    x += L.filt_b.rgb * (1.0 - l) + L.filt_c.rgb * l;
+    x = x * (1.0 - 0.22 * L.filt_b.w) + 0.14 * L.filt_b.w;
+    return mix(c, x, L.filt_c.w);
 }
 
 fn shade(v: V) -> vec4f {
     var uv = v.uv;
-    var alpha = 1.0;
-    if v.screen > L.place.w { alpha = 0.0; }
+    var alpha = revealed(v.screen);
     if uv.x < L.crop.x || uv.y < L.crop.y || uv.x > 1.0 - L.crop.z || uv.y > 1.0 - L.crop.w { alpha = 0.0; }
     if L.edge.z > 0.0 {
         // Distance to a rounded rectangle around what the crop leaves.
@@ -114,30 +356,42 @@ fn shade(v: V) -> vec4f {
     alpha *= masked(uv);
     if L.shape.x > 0.5 { uv.x = 1.0 - uv.x; }
     if L.shape.y > 0.5 { uv.y = 1.0 - uv.y; }
-    let c = blurred(uv);
+    let at = bent(uv);
+    let c = blurred(at);
     var rgb = c.rgb;
     alpha *= c.a;
+    if L.tone3.x > 0.0 {
+        let o = 1.2 / vec2f(textureDimensions(tex));
+        let around = pick(at + vec2f(o.x, 0.0)).rgb + pick(at - vec2f(o.x, 0.0)).rgb + pick(at + vec2f(0.0, o.y)).rgb + pick(at - vec2f(0.0, o.y)).rgb;
+        rgb += (rgb - around * 0.25) * L.tone3.x * 3.0;
+    }
     if L.key.w > 0.5 {
         let d = distance(chroma(rgb), chroma(L.key.rgb));
         alpha *= smoothstep(L.edge.x, L.edge.x + L.edge.y + 0.001, d);
     }
     rgb = (rgb - 0.5) * (1.0 + L.tone.y) + 0.5 + L.tone.x * 0.5;
-    rgb += vec3f(0.12, 0.0, -0.12) * L.tone.w;
+    rgb += vec3f(0.12, 0.0, -0.12) * L.tone.w + vec3f(0.05, -0.07, 0.05) * L.tone2.x;
+    let l = clamp(luma(rgb), 0.0, 1.0);
+    rgb += 0.35 * (L.tone2.z * l * l + L.tone2.w * (1.0 - l) * (1.0 - l));
     rgb = mix(vec3f(luma(rgb)), rgb, 1.0 + L.tone.z);
+    if L.tone2.y != 0.0 { rgb = hue_turned(rgb, L.tone2.y * 0.5 * TAU); }
+    rgb = rgb * (1.0 - 0.22 * L.tone3.y) + 0.14 * L.tone3.y;
+    rgb = touched(graded(rgb), v.uv, at);
     let q = v.uv - 0.5;
     rgb *= 1.0 - L.fx.x * smoothstep(0.25, 0.75, length(q));
     if L.fx.w > 0.0 {
         let n = noise(vec2u(v.pos.xy), u32(L.edge.w * 1000.0));
         rgb += (n - 0.5) * L.fx.w * 0.4;
     }
+    rgb = mix(rgb, vec3f(1.0), L.tone3.z);
     alpha *= L.place.z;
     return vec4f(clamp(rgb, vec3f(0.0), vec3f(1.0)) * alpha, alpha);
 }
 
 @fragment fn fs(v: V) -> @location(0) vec4f { return shade(v); }
 
-// Multiply needs the paper to be white where the layer is clear.
-@fragment fn fs_multiply(v: V) -> @location(0) vec4f {
+// Some blends need the paper to be white where the layer is clear.
+@fragment fn fs_white(v: V) -> @location(0) vec4f {
     let c = shade(v);
     return vec4f(c.rgb + 1.0 - c.a, c.a);
 }

@@ -1,15 +1,18 @@
 //! Puts the layers of one moment together on the GPU.
 use crate::ffmpeg::{DecodeSpec, Decoder};
 use crate::model::*;
-use crate::text::Fonts;
-use eframe::wgpu::{self, util::DeviceExt};
+use crate::presets;
+use crate::text::{self, Fonts};
+use eframe::wgpu;
 use std::collections::HashMap;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Not OpenGL: only having its driver loaded made about one exit in thirty crash.
 pub const BACKENDS: wgpu::Backends = wgpu::Backends::PRIMARY;
 /// How many numbers the shader gets for each layer.
-const UNIFORMS: usize = 40;
+const UNIFORMS: usize = 80;
+/// How far apart they are kept for neighbouring layers. Graphics cards want a multiple of 256.
+const STRIDE: u64 = 512;
 /// How long before a cut the next clip starts loading.
 const PREROLL: f64 = 0.8;
 
@@ -19,7 +22,6 @@ struct Picture {
     uv: Option<wgpu::Texture>,
     w: u32,
     h: u32,
-    uniforms: wgpu::Buffer,
     bind: wgpu::BindGroup,
 }
 
@@ -27,21 +29,50 @@ struct Picture {
 struct Slot {
     dec: Option<Decoder>,
     pic: Option<Picture>,
-    /// The text and size the picture was drawn from.
-    text: Option<(Text, u32)>,
+    /// What the picture was drawn from, when that was not a file.
+    drawn: Option<(Source, u32, usize)>,
     used: bool,
 }
 
 pub struct Compositor {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// For the numbers, and for the pictures.
+    numbers: wgpu::BindGroupLayout,
     layout: wgpu::BindGroupLayout,
+    uniforms: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     sampler: wgpu::Sampler,
     pipelines: Vec<wgpu::RenderPipeline>,
     slots: HashMap<u64, Slot>,
     fonts: Fonts,
     target: Option<wgpu::Texture>,
+    /// A copy of what is drawn so far, for adjustment layers.
+    behind: Option<Picture>,
+    /// A tiny copy of the picture, for the blurred background.
+    small: Option<Picture>,
     nv12: Option<Nv12>,
+}
+
+/// Part of the target to draw one moment of one project in, in pixels.
+pub struct Cell<'a> {
+    pub p: &'a Project,
+    pub t: f64,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+/// Something to draw: where its numbers are, and which picture it is.
+struct Quad {
+    at: u32,
+    cell: usize,
+    blend: Blend,
+    of: Of,
+}
+enum Of {
+    Clip(u64),
+    Behind,
+    Small,
 }
 
 impl Compositor {
@@ -53,18 +84,16 @@ impl Compositor {
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: None,
-            entries: &[
-                entry(0, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
-                entry(1, picture),
-                entry(2, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
-                entry(3, picture),
-            ],
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let group = |entries: &[wgpu::BindGroupLayoutEntry]| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries });
+        let numbers = wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: None };
+        let numbers = group(&[entry(0, numbers)]);
+        let layout = group(&[entry(0, picture), entry(1, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)), entry(2, picture)]);
+        let layouts = [Some(&numbers), Some(&layout)];
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &layouts, immediate_size: 0 });
         use wgpu::BlendFactor as F;
-        let part = |src_factor, dst_factor| wgpu::BlendComponent { src_factor, dst_factor, operation: wgpu::BlendOperation::Add };
+        use wgpu::BlendOperation as Op;
+        let mixed = |src_factor, dst_factor, operation| wgpu::BlendComponent { src_factor, dst_factor, operation };
+        let part = |src_factor, dst_factor| mixed(src_factor, dst_factor, Op::Add);
         let pipelines = Blend::ALL
             .iter()
             .map(|b| {
@@ -73,6 +102,9 @@ impl Compositor {
                     Blend::Add => part(F::One, F::One),
                     Blend::Screen => part(F::One, F::OneMinusSrc),
                     Blend::Multiply => part(F::Dst, F::Zero),
+                    Blend::Lighten => mixed(F::One, F::One, Op::Max),
+                    Blend::Darken => mixed(F::One, F::One, Op::Min),
+                    Blend::Subtract => mixed(F::One, F::One, Op::ReverseSubtract),
                 };
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: None,
@@ -83,7 +115,7 @@ impl Compositor {
                     multisample: Default::default(),
                     fragment: Some(wgpu::FragmentState {
                         module: &module,
-                        entry_point: Some(if *b == Blend::Multiply { "fs_multiply" } else { "fs" }),
+                        entry_point: Some(if matches!(b, Blend::Multiply | Blend::Darken) { "fs_white" } else { "fs" }),
                         targets: &[Some(wgpu::ColorTargetState {
                             format: FORMAT,
                             blend: Some(wgpu::BlendState { color, alpha: part(F::One, F::OneMinusSrcAlpha) }),
@@ -97,7 +129,21 @@ impl Compositor {
             })
             .collect();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
-        Self { device, queue, layout, sampler, pipelines, slots: HashMap::new(), fonts: Fonts::default(), target: None, nv12: None }
+        Self {
+            device,
+            queue,
+            numbers,
+            layout,
+            uniforms: None,
+            sampler,
+            pipelines,
+            slots: HashMap::new(),
+            fonts: Fonts::default(),
+            target: None,
+            behind: None,
+            small: None,
+            nv12: None,
+        }
     }
 
     /// A compositor of its own, for exporting without a window.
@@ -123,105 +169,176 @@ impl Compositor {
     /// Draws the project at `t`. `wait` holds out for exact frames instead of showing what is there.
     /// Also says whether some picture is still on its way.
     pub fn render(&mut self, p: &Project, t: f64, w: u32, h: u32, wait: bool) -> (&wgpu::Texture, bool) {
+        self.draw(&[Cell { p, t, x: 0, y: 0, w, h }], w, h, wait)
+    }
+    /// Draws many little projects next to each other.
+    pub fn draw(&mut self, cells: &[Cell], w: u32, h: u32, wait: bool) -> (&wgpu::Texture, bool) {
         let mut loading = false;
         self.slots.values_mut().for_each(|s| s.used = false);
-        // Half a frame of slack, so rounding never lands on the frame before.
-        let layers = p.layers(t + 1e-6);
-        for l in &layers {
-            loading |= self.load(p, l.clip, l.local, w, h, wait);
+        // A little slack, so rounding never lands on the frame before.
+        let layers: Vec<(usize, Layer)> = cells.iter().enumerate().flat_map(|(i, c)| c.p.layers(c.t + 1e-6).into_iter().map(move |l| (i, l))).collect();
+        for (i, l) in &layers {
+            loading |= self.load(cells[*i].p, l.clip, l.local, l.typed, cells[*i].w, cells[*i].h, wait);
         }
-        if !wait {
-            let soon = p.tracks.iter().filter(|tr| tr.kind == TrackKind::Video && !tr.hidden).flat_map(|tr| &tr.clips);
-            for c in soon.filter(|c| c.start > t && c.start < t + PREROLL) {
-                self.load(p, c, 0.0, w, h, false);
+        if let ([c], false) = (cells, wait) {
+            let soon = c.p.tracks.iter().filter(|tr| tr.kind == TrackKind::Video && !tr.hidden).flat_map(|tr| &tr.clips);
+            for next in soon.filter(|n| n.start > c.t && n.start < c.t + PREROLL) {
+                self.load(c.p, next, 0.0, 1.0, w, h, false);
             }
         }
         self.slots.retain(|_, s| s.used);
 
+        use wgpu::TextureUsages as U;
         if self.target.as_ref().is_none_or(|x| x.width() != w || x.height() != h) {
-            self.target = Some(self.device.create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            }));
+            self.target = Some(texture(&self.device, w, h, FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC));
         }
-        let target = self.target.as_ref().unwrap();
-        for l in &layers {
-            if let Some(pic) = self.slots.get(&l.clip.id).and_then(|s| s.pic.as_ref()) {
-                let media = p.media_of(l.clip);
-                let data: Vec<u8> = uniforms(l, media, pic, w, h, t).iter().flat_map(|f| f.to_le_bytes()).collect();
-                self.queue.write_buffer(&pic.uniforms, 0, &data);
+        let mut numbers: Vec<u8> = vec![];
+        let mut add = |n: [f32; UNIFORMS]| {
+            let at = numbers.len();
+            numbers.extend(n.iter().flat_map(|f| f.to_le_bytes()));
+            numbers.resize(at + STRIDE as usize, 0);
+            at as u32
+        };
+        let mut quads = vec![];
+        // A blurred copy of the picture at the back, made tiny first so that it blurs well.
+        let mut tiny = None;
+        let back = layers.iter().find(|(_, l)| matches!(l.clip.source, Source::Media(_)) && self.slots.get(&l.clip.id).is_some_and(|s| s.pic.is_some()));
+        if let ([c], Some((_, l))) = (cells, back)
+            && c.p.background_blur
+        {
+            let pic = self.slots[&l.clip.id].pic.as_ref().unwrap();
+            let (sw, sh) = (128, (128 * h / w).max(2));
+            if self.small.as_ref().is_none_or(|s| s.w != sw || s.h != sh) {
+                let tex = texture(&self.device, sw, sh, FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
+                self.small = Some(picture(&self.device, &self.layout, &self.sampler, tex, None));
+            }
+            let still = Layer { x: 0.0, y: 0.0, rotation: 0.0, stretch: 1.0, opacity: 1.0, reveal: (1.0, Reveal::Right), blur: 0.0, mosaic: 0.0, glitch: 0.0, ..l.clone() };
+            let (cw, ch) = (w as f64, h as f64);
+            let cover = (cw / pic.w as f64).max(ch / pic.h as f64);
+            let first = Look { blur: 0.3, ..Default::default() };
+            tiny = Some((l.clip.id, add(uniforms(&still, &first, (pic.w as f64 * cover, pic.h as f64 * cover), pic.uv.is_some(), cw, ch, c.t))));
+            let dim = Look { blur: 1.0, brightness: -0.2, ..Default::default() };
+            quads.push(Quad { at: add(uniforms(&still, &dim, (cw * 1.1, ch * 1.1), false, cw, ch, c.t)), cell: 0, blend: Blend::Normal, of: Of::Small });
+        }
+        for (i, l) in &layers {
+            let c = &cells[*i];
+            let (cw, ch) = (c.w as f64, c.h as f64);
+            if l.clip.source == Source::Adjust {
+                let flat = Layer { x: 0.0, y: 0.0, rotation: 0.0, stretch: 1.0, ..l.clone() };
+                let at = add(uniforms(&flat, &l.clip.look, (cw, ch), false, cw, ch, c.t));
+                quads.push(Quad { at, cell: *i, blend: Blend::Normal, of: Of::Behind });
+            } else if let Some(pic) = self.slots.get(&l.clip.id).and_then(|s| s.pic.as_ref()) {
+                let size = layer_size(l, c.p.media_of(l.clip), (pic.w as f64, pic.h as f64), cw, ch);
+                let at = add(uniforms(l, &l.clip.look, size, pic.uv.is_some(), cw, ch, c.t));
+                quads.push(Quad { at, cell: *i, blend: l.clip.look.blend, of: Of::Clip(l.clip.id) });
             }
         }
+        if quads.iter().any(|q| matches!(q.of, Of::Behind)) && self.behind.as_ref().is_none_or(|b| b.w != w || b.h != h) {
+            let tex = texture(&self.device, w, h, FORMAT, U::COPY_DST | U::TEXTURE_BINDING);
+            self.behind = Some(picture(&self.device, &self.layout, &self.sampler, tex, None));
+        }
+        if self.uniforms.as_ref().is_none_or(|u| u.0.size() < numbers.len() as u64) {
+            let size = (numbers.len() as u64).next_power_of_two().max(STRIDE * 16);
+            let usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false });
+            let one = wgpu::BufferBinding { buffer: &buffer, offset: 0, size: std::num::NonZero::new(UNIFORMS as u64 * 4) };
+            let entries = &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(one) }];
+            let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.numbers, entries });
+            self.uniforms = Some((buffer, bind));
+        }
+        let (buffer, bind) = self.uniforms.as_ref().unwrap();
+        self.queue.write_buffer(buffer, 0, &numbers);
+
+        let target = self.target.as_ref().unwrap();
         let view = target.create_view(&Default::default());
         let mut enc = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                })],
-                ..Default::default()
-            });
-            for l in &layers {
-                let Some(pic) = self.slots.get(&l.clip.id).and_then(|s| s.pic.as_ref()) else { continue };
-                pass.set_pipeline(&self.pipelines[l.clip.look.blend as usize]);
-                pass.set_bind_group(0, &pic.bind, &[]);
-                pass.draw(0..4, 0..1);
-            }
+        let begin = |enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, load| {
+            let ops = wgpu::Operations { load, store: wgpu::StoreOp::Store };
+            let onto = wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops };
+            enc.begin_render_pass(&wgpu::RenderPassDescriptor { color_attachments: &[Some(onto)], ..Default::default() }).forget_lifetime()
+        };
+        if let (Some((id, at)), Some(small)) = (tiny, &self.small) {
+            let mut pass = begin(&mut enc, &small.tex.create_view(&Default::default()), wgpu::LoadOp::Clear(wgpu::Color::BLACK));
+            pass.set_pipeline(&self.pipelines[0]);
+            pass.set_bind_group(0, bind, &[at]);
+            pass.set_bind_group(1, &self.slots[&id].pic.as_ref().unwrap().bind, &[]);
+            pass.draw(0..4, 0..1);
         }
+        let [r, g, b] = cells.first().map_or([0; 3], |c| c.p.background).map(|v| v as f64 / 255.0);
+        let mut pass = Some(begin(&mut enc, &view, wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 })));
+        for q in &quads {
+            let pic = match q.of {
+                Of::Clip(id) => self.slots[&id].pic.as_ref(),
+                Of::Small => self.small.as_ref(),
+                Of::Behind => {
+                    // A pass cannot read what it is drawing, so it gets a copy.
+                    drop(pass.take());
+                    let copy = self.behind.as_ref().unwrap();
+                    enc.copy_texture_to_texture(target.as_image_copy(), copy.tex.as_image_copy(), target.size());
+                    pass = Some(begin(&mut enc, &view, wgpu::LoadOp::Load));
+                    Some(copy)
+                }
+            };
+            let (pass, pic, c) = (pass.as_mut().unwrap(), pic.unwrap(), &cells[q.cell]);
+            pass.set_viewport(c.x as f32, c.y as f32, c.w as f32, c.h as f32, 0.0, 1.0);
+            pass.set_pipeline(&self.pipelines[q.blend as usize]);
+            pass.set_bind_group(0, bind, &[q.at]);
+            pass.set_bind_group(1, &pic.bind, &[]);
+            pass.draw(0..4, 0..1);
+        }
+        drop(pass);
         self.queue.submit([enc.finish()]);
         (self.target.as_ref().unwrap(), loading)
     }
 
     /// Gets a clip's picture for `local` seconds in onto the GPU. True while it is not there yet.
-    fn load(&mut self, p: &Project, clip: &Clip, local: f64, w: u32, h: u32, wait: bool) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn load(&mut self, p: &Project, clip: &Clip, local: f64, typed: f64, w: u32, h: u32, wait: bool) -> bool {
         let slot = self.slots.entry(clip.id).or_default();
         slot.used = true;
-        match &clip.source {
-            Source::Text(text) => {
-                let biggest = clip.scale.keys.iter().map(|k| k.v).fold(clip.scale.base, f64::max).clamp(0.1, 4.0);
-                let px = h as f32 / 1080.0 * biggest as f32;
-                let key = (text.clone(), (px * 1000.0) as u32);
-                if slot.text.as_ref() != Some(&key) {
-                    if let Some((tw, th, data)) = self.fonts.draw(text, px) {
-                        slot.pic = Some(upload(&self.device, &self.queue, &self.layout, &self.sampler, slot.pic.take(), tw, th, false, &data));
-                    }
-                    slot.text = Some(key);
-                }
-                false
-            }
-            Source::Media(id) => {
-                let Some(m) = p.media(*id).filter(|m| m.kind != MediaKind::Audio) else { return false };
-                // Decode no larger than it will be seen, and never larger than the file.
-                let zoom = clip.scale.keys.iter().map(|k| k.v).fold(clip.scale.base, f64::max).max(0.1);
-                let fit = (w as f64 / m.width as f64).min(h as f64 / m.height as f64) * if wait { zoom } else { 1.0 };
-                let dim = |n: u32| ((n as f64 * fit.min(1.0)).round() as u32).clamp(2, 8192) & !1;
-                let spec = DecodeSpec { media: m.clone(), src_in: clip.src_in, speed: clip.speed.clone(), fps: p.fps, w: dim(m.width), h: dim(m.height) };
-                let k = if m.kind == MediaKind::Image { 0 } else { (local * p.fps as f64 + 1e-4).floor().max(0.0) as i64 };
-                let reopen = match &slot.dec {
-                    None => true,
-                    Some(d) if d.spec != spec => wait || !d.is_warming_up(),
-                    Some(d) => !d.can_reach(k) && (wait || !d.is_warming_up()),
+        let Source::Media(id) = &clip.source else {
+            let px = h as f32 / 1080.0 * biggest(clip) as f32;
+            let letters = match &clip.source {
+                Source::Adjust => return false,
+                Source::Text(t) if typed < 1.0 => (t.content.chars().count() as f64 * typed) as usize,
+                _ => usize::MAX,
+            };
+            let key = (clip.source.clone(), (px * 1000.0) as u32, letters);
+            if slot.drawn.as_ref() != Some(&key) {
+                let pic = match &clip.source {
+                    Source::Text(t) => self.fonts.draw(t, px, letters),
+                    Source::Sticker(s) => text::emoji(s, px * 1080.0 * STICKER as f32),
+                    Source::Fill(f) => Some(shaded(f)),
+                    Source::Sample(n) => Some(presets::sample(*n)),
+                    Source::Media(_) | Source::Adjust => None,
                 };
-                if reopen {
-                    slot.dec = Some(Decoder::open(spec, k));
-                }
-                let d = slot.dec.as_mut().unwrap();
-                if let Some(frame) = d.advance(k, wait) {
-                    let (fw, fh, nv12) = (d.spec.w, d.spec.h, d.spec.nv12());
-                    slot.pic = Some(upload(&self.device, &self.queue, &self.layout, &self.sampler, slot.pic.take(), fw, fh, nv12, &frame));
-                }
-                !d.can_reach(k) || d.is_behind(k)
+                let old = slot.pic.take();
+                slot.pic = pic.map(|(tw, th, data)| upload(&self.device, &self.queue, &self.layout, &self.sampler, old, tw, th, false, &data));
+                slot.drawn = Some(key);
             }
+            return false;
+        };
+        let Some(m) = p.media(*id).filter(|m| m.kind != MediaKind::Audio) else { return false };
+        // Decode no larger than it will be seen, and never larger than the file.
+        let zoom = clip.scale.keys.iter().map(|k| k.v).fold(clip.scale.base, f64::max).max(0.1);
+        let fit = (w as f64 / m.width as f64).min(h as f64 / m.height as f64) * if wait { zoom } else { 1.0 };
+        let dim = |n: u32| ((n as f64 * fit.min(1.0)).round() as u32).clamp(2, 8192) & !1;
+        let spec = DecodeSpec { media: m.clone(), src_in: clip.src_in, speed: clip.speed.clone(), fps: p.fps, w: dim(m.width), h: dim(m.height) };
+        let k = if m.kind == MediaKind::Image { 0 } else { (local * p.fps as f64 + 1e-4).floor().max(0.0) as i64 };
+        let reopen = match &slot.dec {
+            None => true,
+            Some(d) if d.spec != spec => wait || !d.is_warming_up(),
+            Some(d) => !d.can_reach(k) && (wait || !d.is_warming_up()),
+        };
+        if reopen {
+            slot.dec = Some(Decoder::open(spec, k));
         }
+        let d = slot.dec.as_mut().unwrap();
+        if let Some(frame) = d.advance(k, wait) {
+            let (fw, fh, nv12) = (d.spec.w, d.spec.h, d.spec.nv12());
+            slot.pic = Some(upload(&self.device, &self.queue, &self.layout, &self.sampler, slot.pic.take(), fw, fh, nv12, &frame));
+        }
+        !d.can_reach(k) || d.is_behind(k)
     }
 
     /// Starts fetching the last rendered picture from the graphics card, as NV12.
@@ -238,18 +355,7 @@ impl Compositor {
         });
         let nv12 = self.nv12.get_or_insert_with(|| Nv12::new(&self.device));
         if nv12.planes.as_ref().is_none_or(|p| p.0.size() != target.size()) {
-            let plane = |w, h, format| {
-                self.device.create_texture(&wgpu::TextureDescriptor {
-                    label: None,
-                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                })
-            };
+            let plane = |w, h, format| texture(&self.device, w, h, format, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
             nv12.planes = Some((plane(w, h, wgpu::TextureFormat::R8Unorm), plane(w / 2, h / 2, wgpu::TextureFormat::Rg8Unorm)));
         }
         let (y, uv) = nv12.planes.as_ref().unwrap();
@@ -335,41 +441,57 @@ impl Snapshot {
     }
 }
 
+fn texture(device: &wgpu::Device, w: u32, h: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    })
+}
+
+fn picture(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, tex: wgpu::Texture, uv: Option<wgpu::Texture>) -> Picture {
+    let view = |t: &wgpu::Texture| t.create_view(&Default::default());
+    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view(&tex)) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view(uv.as_ref().unwrap_or(&tex))) },
+        ],
+    });
+    Picture { w: tex.width(), h: tex.height(), tex, uv, bind }
+}
+
+/// How high a sticker is, as a share of the canvas.
+const STICKER: f64 = 0.25;
+/// How high a shape is.
+const SHAPE: f64 = 0.4;
+
+/// The largest a drawn clip ever gets, which is the size it is drawn at.
+fn biggest(c: &Clip) -> f64 {
+    c.scale.keys.iter().map(|k| k.v).fold(c.scale.base, f64::max).clamp(0.1, 4.0)
+}
+
+/// A colour patch as a picture, one pixel wide.
+fn shaded(f: &Fill) -> (u32, u32, Vec<u8>) {
+    let step = |i: u32| std::array::from_fn::<u8, 4, _>(|k| ((f.top[k] as u32 * (63 - i) + f.bottom[k] as u32 * i) / 63) as u8);
+    (1, 64, (0..64).flat_map(step).collect())
+}
+
 /// Puts pixels on the graphics card, into the old picture when it has the right shape.
 #[allow(clippy::too_many_arguments)]
 fn upload(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, old: Option<Picture>, w: u32, h: u32, nv12: bool, data: &[u8]) -> Picture {
     let pic = old.filter(|p| p.w == w && p.h == h && p.uv.is_some() == nv12).unwrap_or_else(|| {
-        let plane = |w, h, format| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            })
-        };
+        let plane = |w, h, format| texture(device, w, h, format, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
         let tex = plane(w, h, if nv12 { wgpu::TextureFormat::R8Unorm } else { FORMAT });
         let uv = nv12.then(|| plane(w / 2, h / 2, wgpu::TextureFormat::Rg8Unorm));
-        let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: &[0; UNIFORMS * 4],
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let view = |t: &wgpu::Texture| t.create_view(&Default::default());
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view(&tex)) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&view(uv.as_ref().unwrap_or(&tex))) },
-            ],
-        });
-        Picture { tex, uv, w, h, uniforms, bind }
+        picture(device, layout, sampler, tex, uv)
     });
     let put = |t: &wgpu::Texture, data: &[u8], stride| {
         let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: None };
@@ -388,39 +510,54 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLa
 
 /// The size a layer has on a `w` x `h` canvas before rotation, in pixels.
 pub fn layer_size(l: &Layer, media: Option<&Media>, pic: (f64, f64), w: f64, h: f64) -> (f64, f64) {
-    match media {
-        Some(m) => {
+    match (&l.clip.source, media) {
+        (_, Some(m)) => {
             let fit = (w / m.width as f64).min(h / m.height as f64) * l.scale;
             (m.width as f64 * fit, m.height as f64 * fit)
         }
-        None => {
-            // Text is drawn at its biggest size, so shrink it to the size it has now.
-            let biggest = l.clip.scale.keys.iter().map(|k| k.v).fold(l.clip.scale.base, f64::max).clamp(0.1, 4.0);
-            (pic.0 * l.scale / biggest, pic.1 * l.scale / biggest)
+        (Source::Sticker(_), _) => (h * STICKER * l.scale * pic.0 / pic.1, h * STICKER * l.scale),
+        (Source::Fill(Fill { aspect: Some(a), .. }), _) => {
+            let tall = h * SHAPE * l.scale / (*a as f64).max(1.0);
+            (tall * *a as f64, tall)
         }
+        // Text is drawn at its biggest size, so shrink it to the size it has now.
+        (Source::Text(_), _) => (pic.0 * l.scale / biggest(l.clip), pic.1 * l.scale / biggest(l.clip)),
+        _ => (w * l.scale, h * l.scale),
     }
 }
 
-fn uniforms(l: &Layer, media: Option<&Media>, pic: &Picture, w: u32, h: u32, t: f64) -> [f32; UNIFORMS] {
-    let (cw, ch) = (w as f64, h as f64);
-    let (lw, lh) = layer_size(l, media, (pic.w as f64, pic.h as f64), cw, ch);
+/// `size` is the layer's size in pixels on a `cw` x `ch` canvas.
+fn uniforms(l: &Layer, k: &Look, size: (f64, f64), nv12: bool, cw: f64, ch: f64, t: f64) -> [f32; UNIFORMS] {
+    let (lw, lh) = (size.0 * l.stretch, size.1);
     let (sin, cos) = l.rotation.to_radians().sin_cos();
     // Pixels have y down, clip space has y up.
     let (sx, sy) = (2.0 / cw, -2.0 / ch);
-    let k = &l.clip.look;
     let mask = k.mask.unwrap_or(Mask { shape: MaskShape::Circle, x: 0.0, y: 0.0, w: 1.0, h: 1.0, turn: 0.0, feather: 0.0, invert: false });
     let f = |v: f64| v as f32;
     let flag = |b: bool| if b { 1.0 } else { 0.0 };
-    [
+    let filter = k.filter.as_ref().and_then(|x| Some((presets::FILTERS.iter().find(|p| p.0 == x.name)?.1, x.amount)));
+    let (g, amount) = filter.unwrap_or(([0.0; 11], 0.0));
+    let mut out = [0.0; UNIFORMS];
+    out[..64].copy_from_slice(&[
         f(lw * cos * sx), f(lw * sin * sy), f(-lh * sin * sx), f(lh * cos * sy),
-        f(l.x * 2.0), f(-l.y * 2.0), f(l.opacity.clamp(0.0, 1.0)), f(l.reveal),
+        f(l.x * 2.0), f(-l.y * 2.0), f(l.opacity.clamp(0.0, 1.0)), f(l.reveal.0),
         k.brightness, k.contrast, k.saturation, k.temperature,
-        k.vignette, k.blur, k.rgb_split, k.grain,
+        k.vignette, k.blur + f(l.blur), k.rgb_split, k.grain,
         k.key_color[0], k.key_color[1], k.key_color[2], flag(k.key_on),
         k.key_tolerance, k.key_softness, k.corner, f(t.fract()),
         k.crop[0], k.crop[1], k.crop[2], k.crop[3],
-        flag(k.flip_h), flag(k.flip_v), f(lw / lh), flag(pic.uv.is_some()),
+        flag(k.flip_h), flag(k.flip_v), f(size.0 / size.1), flag(nv12),
         mask.x, mask.y, mask.w, mask.h,
         k.mask.map_or(0.0, |m| m.shape as u8 as f32 + 1.0), mask.turn.to_radians(), mask.feather, flag(mask.invert),
-    ]
+        k.tint, k.hue, k.highlights, k.shadows,
+        k.sharpen, k.fade, f(l.flash), f(l.local),
+        l.reveal.1 as u8 as f32, f(l.mosaic), f(l.glitch), f(cw / ch),
+        g[0], g[1], g[2], g[3],
+        g[4], g[5], g[6], g[10],
+        g[7], g[8], g[9], amount,
+    ]);
+    for (e, to) in k.effects.iter().zip(out[64..].as_chunks_mut::<4>().0) {
+        to[..3].copy_from_slice(&[e.kind as u8 as f32 + 1.0, e.amount, f(l.local) * e.speed]);
+    }
+    out
 }

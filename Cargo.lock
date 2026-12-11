@@ -1641,6 +1641,7 @@ dependencies = [
  "serde",
  "serde_json",
  "ttf-parser",
+ "vello_cpu",
 ]
 
 [[package]]

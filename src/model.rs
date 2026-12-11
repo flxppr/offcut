@@ -2,6 +2,21 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// An enum whose values have names to show.
+macro_rules! named {
+    ($(#[$doc:meta])* $name:ident { $($v:ident = $label:literal),* $(,)? }) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+        pub enum $name { $($v),* }
+        impl $name {
+            pub const ALL: &'static [$name] = &[$($name::$v),*];
+            pub fn label(self) -> &'static str {
+                match self { $($name::$v => $label),* }
+            }
+        }
+    };
+}
+
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Ease {
     Linear,
@@ -203,6 +218,17 @@ pub struct Text {
     pub outline: f32,
     pub outline_color: [u8; 4],
     pub shadow: bool,
+    /// -1 left, 0 middle, 1 right.
+    pub align: i8,
+    /// Extra room between letters, in pixels like the size, and between lines, as a share.
+    pub spacing: f32,
+    pub leading: f32,
+    /// The colour the letters end in at the bottom.
+    pub color2: Option<[u8; 4]>,
+    pub back: Option<[u8; 4]>,
+    pub back_round: f32,
+    pub glow: f32,
+    pub glow_color: [u8; 4],
 }
 impl Default for Text {
     fn default() -> Self {
@@ -214,6 +240,14 @@ impl Default for Text {
             outline: 0.0,
             outline_color: [0, 0, 0, 255],
             shadow: true,
+            align: 0,
+            spacing: 0.0,
+            leading: 0.0,
+            color2: None,
+            back: None,
+            back_round: 0.2,
+            glow: 0.0,
+            glow_color: [255, 80, 200, 255],
         }
     }
 }
@@ -222,6 +256,23 @@ impl Default for Text {
 pub enum Source {
     Media(u64),
     Text(Text),
+    /// An emoji.
+    Sticker(String),
+    Fill(Fill),
+    /// Puts its look on everything behind it.
+    Adjust,
+    /// A made-up picture for the library's tiles.
+    #[serde(skip)]
+    Sample(u8),
+}
+
+/// A plain or shaded patch of colour.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Fill {
+    pub top: [u8; 4],
+    pub bottom: [u8; 4],
+    /// Width over height for a shape, or the whole canvas.
+    pub aspect: Option<f32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -230,9 +281,40 @@ pub enum Blend {
     Add,
     Screen,
     Multiply,
+    Lighten,
+    Darken,
+    Subtract,
 }
 impl Blend {
-    pub const ALL: [Blend; 4] = [Blend::Normal, Blend::Add, Blend::Screen, Blend::Multiply];
+    pub const ALL: [Blend; 7] = [Blend::Normal, Blend::Add, Blend::Screen, Blend::Multiply, Blend::Lighten, Blend::Darken, Blend::Subtract];
+}
+
+named! {
+    /// In the same order as in the shader.
+    EffectKind {
+        Shake = "Camera shake", Pulse = "Zoom pulse", Wave = "Wave", Ripple = "Ripple", Swirl = "Swirl",
+        Fisheye = "Fisheye", Mirror = "Mirror", Kaleidoscope = "Kaleidoscope", Tiles = "Four up", Mosaic = "Mosaic",
+        Glitch = "Glitch", Tape = "VHS", Roll = "Film roll", Split = "RGB split", ZoomBlur = "Zoom blur",
+        Glow = "Glow", Neon = "Neon edges", Sketch = "Pencil", Invert = "Negative", Poster = "Poster",
+        Comic = "Comic dots", Screen = "Old screen", Film = "Old film", Leak = "Light leak", Flash = "Flash",
+        Rainbow = "Colour cycle", Night = "Night vision", Heat = "Heat camera", Snow = "Snow", Rain = "Rain",
+        Sparkle = "Sparkle", Bars = "Cinema bars", Spotlight = "Spotlight",
+    }
+}
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Effect {
+    pub kind: EffectKind,
+    pub amount: f32,
+    pub speed: f32,
+}
+/// How many effects one clip can have.
+pub const EFFECTS: usize = 4;
+
+/// One of the ready-made gradings, by name.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Filter {
+    pub name: String,
+    pub amount: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -264,6 +346,14 @@ pub struct Look {
     pub contrast: f32,
     pub saturation: f32,
     pub temperature: f32,
+    pub tint: f32,
+    pub hue: f32,
+    pub highlights: f32,
+    pub shadows: f32,
+    pub sharpen: f32,
+    pub fade: f32,
+    pub filter: Option<Filter>,
+    pub effects: Vec<Effect>,
     pub vignette: f32,
     pub blur: f32,
     pub rgb_split: f32,
@@ -287,6 +377,14 @@ impl Default for Look {
             contrast: 0.0,
             saturation: 0.0,
             temperature: 0.0,
+            tint: 0.0,
+            hue: 0.0,
+            highlights: 0.0,
+            shadows: 0.0,
+            sharpen: 0.0,
+            fade: 0.0,
+            filter: None,
+            effects: vec![],
             vignette: 0.0,
             blur: 0.0,
             rgb_split: 0.0,
@@ -305,22 +403,44 @@ impl Default for Look {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
-pub enum TransitionKind {
-    Crossfade,
-    DipToBlack,
-    Wipe,
-    Slide,
-    Zoom,
+named! {
+    TransitionKind {
+        Crossfade = "Crossfade", DipToBlack = "Dip to black", DipToWhite = "Flash", Blur = "Blur", Wipe = "Wipe",
+        WipeUp = "Wipe up", Diagonal = "Diagonal", Circle = "Circle", Clock = "Clock", Blinds = "Blinds", Doors = "Doors",
+        Slide = "Slide", SlideUp = "Slide up", Cover = "Cover", Drop = "Drop in", Whip = "Whip pan", Squeeze = "Squeeze",
+        Zoom = "Zoom", Punch = "Punch in", Spin = "Spin", Flip = "Flip", Glitch = "Glitch", Mosaic = "Mosaic", Strobe = "Strobe",
+    }
 }
-impl TransitionKind {
-    pub const ALL: [(TransitionKind, &'static str); 5] = [
-        (TransitionKind::Crossfade, "Crossfade"),
-        (TransitionKind::DipToBlack, "Dip to black"),
-        (TransitionKind::Wipe, "Wipe"),
-        (TransitionKind::Slide, "Slide"),
-        (TransitionKind::Zoom, "Zoom"),
-    ];
+named! {
+    /// How a clip comes on screen. Backwards, how it leaves.
+    MotionKind {
+        Fade = "Fade", Up = "Slide up", Down = "Slide down", Left = "Slide left", Right = "Slide right",
+        Zoom = "Zoom in", Shrink = "Zoom out", Pop = "Pop", Drop = "Drop", Spin = "Spin", Flip = "Flip", Blur = "Blur",
+        Swing = "Swing", Glitch = "Glitch", Wipe = "Wipe", Circle = "Circle", Mosaic = "Mosaic", Type = "Typewriter",
+    }
+}
+named! {
+    /// What a clip keeps doing while it is on screen.
+    CycleKind {
+        Pulse = "Pulse", Shake = "Shake", Float = "Float", Swing = "Swing", Spin = "Spin", Flicker = "Flicker",
+        Bounce = "Bounce", Wobble = "Wobble", DriftIn = "Slow zoom in", DriftOut = "Slow zoom out", Pan = "Slow pan",
+    }
+}
+named! {
+    Voice {
+        Chipmunk = "Chipmunk", High = "High", Low = "Low", Monster = "Monster", Robot = "Robot", Echo = "Echo", Hall = "Hall",
+        Phone = "Phone", Megaphone = "Megaphone", Underwater = "Underwater", Alien = "Alien",
+    }
+}
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Motion {
+    pub kind: MotionKind,
+    pub dur: f64,
+}
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Cycle {
+    pub kind: CycleKind,
+    pub speed: f64,
 }
 
 /// How a clip takes over from the one before it on the same track.
@@ -355,6 +475,20 @@ pub struct Clip {
     pub transition: Option<Transition>,
     pub look: Look,
     pub muted: bool,
+    #[serde(default)]
+    pub enter: Option<Motion>,
+    #[serde(default)]
+    pub leave: Option<Motion>,
+    #[serde(default)]
+    pub cycle: Option<Cycle>,
+    #[serde(default)]
+    pub voice: Option<Voice>,
+    /// Semitones.
+    #[serde(default)]
+    pub pitch: f64,
+    /// Takes out steady background noise.
+    #[serde(default)]
+    pub denoise: bool,
     /// Beat marks, in file seconds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub beats: Vec<f64>,
@@ -379,6 +513,12 @@ impl Clip {
             transition: None,
             look: Look::default(),
             muted: false,
+            enter: None,
+            leave: None,
+            cycle: None,
+            voice: None,
+            pitch: 0.0,
+            denoise: false,
             beats: vec![],
         }
     }
@@ -462,6 +602,11 @@ pub struct Project {
     /// Video tracks draw in order, so later ones are in front.
     pub tracks: Vec<Track>,
     pub next_id: u64,
+    /// What shows where no picture is: a colour, or a blurred copy of the picture.
+    #[serde(default)]
+    pub background: [u8; 3],
+    #[serde(default)]
+    pub background_blur: bool,
 }
 impl Default for Project {
     fn default() -> Self {
@@ -472,11 +617,26 @@ impl Default for Project {
             media: vec![],
             tracks: vec![Track::new(TrackKind::Video), Track::new(TrackKind::Video), Track::new(TrackKind::Audio)],
             next_id: 1,
+            background: [0; 3],
+            background_blur: false,
         }
     }
 }
 
+/// The shape something is uncovered in. Same order as in the shader.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Reveal {
+    Right,
+    Up,
+    Diagonal,
+    Circle,
+    Clock,
+    Blinds,
+    Doors,
+}
+
 /// One picture to draw, with everything that changes over time worked out.
+#[derive(Clone)]
 pub struct Layer<'a> {
     pub clip: &'a Clip,
     /// Seconds since the clip started. Past the end while a transition holds the old clip.
@@ -484,10 +644,19 @@ pub struct Layer<'a> {
     pub x: f64,
     pub y: f64,
     pub scale: f64,
+    /// Makes it narrower, for things that flip over.
+    pub stretch: f64,
     pub rotation: f64,
     pub opacity: f64,
-    /// How much of the canvas a wipe has uncovered, from the left.
-    pub reveal: f64,
+    /// How much of the canvas has been uncovered, and in what shape.
+    pub reveal: (f64, Reveal),
+    pub blur: f64,
+    pub mosaic: f64,
+    pub glitch: f64,
+    /// How white it is.
+    pub flash: f64,
+    /// How much of a text has been typed.
+    pub typed: f64,
 }
 
 impl Project {
@@ -537,7 +706,7 @@ impl Project {
     pub fn media_of(&self, clip: &Clip) -> Option<&Media> {
         match clip.source {
             Source::Media(id) => self.media(id),
-            Source::Text(_) => None,
+            _ => None,
         }
     }
     pub fn find(&self, id: u64) -> Option<(usize, usize)> {
@@ -570,8 +739,10 @@ impl Project {
         right.trim_left(t);
         right.fade_in = 0.0;
         right.transition = None;
+        right.enter = None;
         left.dur = t - left.start;
         left.fade_out = 0.0;
+        left.leave = None;
         self.tracks[ti].insert(right);
         Some(new)
     }
@@ -591,40 +762,12 @@ impl Project {
         for track in self.tracks.iter().filter(|t| t.kind == TrackKind::Video && !t.hidden) {
             let Some(i) = track.clips.iter().position(|c| t >= c.start && t < c.end()) else { continue };
             let clip = &track.clips[i];
-            let mut new = layer(clip, t);
+            let mut new = layer(clip, t, false);
             if let Some(tr) = clip.transition.filter(|tr| tr.dur > 0.0 && t - clip.start < tr.dur) {
                 let p = (t - clip.start) / tr.dur;
                 let before = i.checked_sub(1).map(|j| &track.clips[j]).filter(|c| (c.end() - clip.start).abs() < 1e-3);
-                let mut old = before.map(|c| {
-                    let mut l = layer(c, t);
-                    // Its own fade out would already have hidden it.
-                    l.opacity = c.opacity.at(l.local);
-                    l
-                });
-                match tr.kind {
-                    TransitionKind::Crossfade => new.opacity *= p,
-                    TransitionKind::DipToBlack => {
-                        new.opacity *= (p * 2.0 - 1.0).max(0.0);
-                        if let Some(o) = &mut old {
-                            o.opacity *= (1.0 - p * 2.0).max(0.0);
-                        }
-                    }
-                    TransitionKind::Wipe => new.reveal = Ease::Smooth.apply(p),
-                    TransitionKind::Slide => {
-                        let e = Ease::Smooth.apply(p);
-                        new.x += 1.0 - e;
-                        if let Some(o) = &mut old {
-                            o.x -= e;
-                        }
-                    }
-                    TransitionKind::Zoom => {
-                        new.opacity *= p;
-                        new.scale *= 0.7 + 0.3 * Ease::Out.apply(p);
-                        if let Some(o) = &mut old {
-                            o.scale *= 1.0 + 0.4 * p;
-                        }
-                    }
-                }
+                let mut old = before.map(|c| layer(c, t, true));
+                cross(tr.kind, p, old.as_mut(), &mut new);
                 out.extend(old);
             }
             out.push(new);
@@ -633,17 +776,205 @@ impl Project {
     }
 }
 
-fn layer(clip: &Clip, t: f64) -> Layer<'_> {
+/// `held` is for the clip a transition is leaving: it must not have left by itself already.
+fn layer(clip: &Clip, t: f64, held: bool) -> Layer<'_> {
     let local = t - clip.start;
-    Layer {
+    let mut l = Layer {
         clip,
         local,
         x: clip.x.at(local),
         y: clip.y.at(local),
         scale: clip.scale.at(local),
+        stretch: 1.0,
         rotation: clip.rotation.at(local),
-        opacity: clip.opacity.at(local) * clip.fade(local),
-        reveal: 1.0,
+        opacity: clip.opacity.at(local) * if held { 1.0 } else { clip.fade(local) },
+        reveal: (1.0, Reveal::Right),
+        blur: 0.0,
+        mosaic: 0.0,
+        glitch: 0.0,
+        flash: 0.0,
+        typed: 1.0,
+    };
+    if let Some(c) = clip.cycle {
+        cycle(c, clip.dur, &mut l);
+    }
+    if let Some(m) = clip.enter.filter(|m| local < m.dur) {
+        motion(m.kind, (local / m.dur).clamp(0.0, 1.0), &mut l);
+    }
+    if let Some(m) = clip.leave.filter(|m| !held && clip.dur - local < m.dur) {
+        motion(m.kind, ((clip.dur - local) / m.dur).clamp(0.0, 1.0), &mut l);
+    }
+    l
+}
+
+/// Falls and bounces to rest, from 0 to 1.
+fn bounce(u: f64) -> f64 {
+    let (n, d) = (7.5625, 2.75);
+    match u * d {
+        x if x < 1.0 => n * u * u,
+        x if x < 2.0 => n * (u - 1.5 / d).powi(2) + 0.75,
+        x if x < 2.5 => n * (u - 2.25 / d).powi(2) + 0.9375,
+        _ => n * (u - 2.625 / d).powi(2) + 0.984375,
+    }
+}
+
+/// `k` goes from 0, not there yet, to 1, at rest.
+fn motion(kind: MotionKind, k: f64, l: &mut Layer) {
+    use MotionKind as M;
+    let e = Ease::Out.apply(k);
+    let left = 1.0 - e;
+    // Everything that moves also fades, or it would pop into view.
+    if !matches!(kind, M::Wipe | M::Circle | M::Type | M::Drop) {
+        l.opacity *= (k * 2.5).min(1.0);
+    }
+    match kind {
+        M::Fade => l.opacity *= k,
+        M::Up => l.y += 0.4 * left,
+        M::Down => l.y -= 0.4 * left,
+        M::Left => l.x += 0.4 * left,
+        M::Right => l.x -= 0.4 * left,
+        M::Zoom => l.scale *= 0.3 + 0.7 * e,
+        M::Shrink => l.scale *= 1.0 + 1.2 * left,
+        // Overshoots a little before it settles.
+        M::Pop => l.scale *= (1.0 + 2.7 * (k - 1.0).powi(3) + 1.7 * (k - 1.0).powi(2)).max(0.01),
+        M::Drop => l.y -= 1.2 * (1.0 - bounce(k)),
+        M::Spin => {
+            l.rotation -= 360.0 * left;
+            l.scale *= 0.2 + 0.8 * e;
+        }
+        M::Flip => l.stretch *= e.max(0.01),
+        M::Blur => l.blur += 1.5 * left,
+        M::Swing => l.rotation += 35.0 * (1.0 - k) * (k * 14.0).cos(),
+        M::Glitch => l.glitch += 1.0 - k,
+        M::Wipe => l.reveal = (e, Reveal::Right),
+        M::Circle => l.reveal = (e, Reveal::Circle),
+        M::Mosaic => l.mosaic += 1.0 - k,
+        M::Type => l.typed = k,
+    }
+}
+
+fn cycle(c: Cycle, dur: f64, l: &mut Layer) {
+    use CycleKind as C;
+    let t = l.local * c.speed;
+    let turn = t * std::f64::consts::TAU;
+    let way = (l.local / dur).clamp(0.0, 1.0);
+    match c.kind {
+        C::Pulse => l.scale *= 1.0 + 0.06 * turn.sin(),
+        C::Shake => {
+            l.x += 0.008 * ((turn * 5.3).sin() + (turn * 7.9).sin() * 0.6);
+            l.y += 0.008 * ((turn * 6.1).sin() + (turn * 8.7).sin() * 0.6);
+        }
+        C::Float => l.y += 0.025 * (turn * 0.5).sin(),
+        C::Swing => l.rotation += 8.0 * (turn * 0.7).sin(),
+        C::Spin => l.rotation += 120.0 * t,
+        C::Flicker => l.opacity *= if (turn * 3.1).sin() * (turn * 1.7).sin() > 0.55 { 0.25 } else { 1.0 },
+        C::Bounce => l.y -= 0.05 * (turn * 0.5).sin().abs(),
+        C::Wobble => {
+            l.stretch *= 1.0 + 0.08 * turn.sin();
+            l.rotation += 2.0 * (turn * 0.5).sin();
+        }
+        C::DriftIn => l.scale *= 1.0 + 0.2 * way * c.speed,
+        C::DriftOut => l.scale *= 1.0 + 0.2 * (1.0 - way) * c.speed,
+        C::Pan => {
+            l.scale *= 1.2;
+            l.x += 0.1 * (1.0 - 2.0 * way);
+        }
+    }
+}
+
+/// A transition that is `p` of the way from `old` to `new`.
+fn cross(kind: TransitionKind, p: f64, old: Option<&mut Layer>, new: &mut Layer) {
+    use TransitionKind as T;
+    let e = Ease::Smooth.apply(p);
+    // Most there in the middle.
+    let mid = (p * std::f64::consts::PI).sin();
+    let half = if p < 0.5 { 0.0 } else { 1.0 };
+    match kind {
+        T::Crossfade => new.opacity *= p,
+        T::DipToBlack => new.opacity *= (p * 2.0 - 1.0).max(0.0),
+        T::DipToWhite => {
+            new.opacity *= half;
+            new.flash = (2.0 - p * 2.0).min(1.0);
+        }
+        T::Blur => {
+            new.opacity *= p;
+            new.blur += 1.5 * (1.0 - e);
+        }
+        T::Wipe => new.reveal = (e, Reveal::Right),
+        T::WipeUp => new.reveal = (e, Reveal::Up),
+        T::Diagonal => new.reveal = (e, Reveal::Diagonal),
+        T::Circle => new.reveal = (e, Reveal::Circle),
+        T::Clock => new.reveal = (p, Reveal::Clock),
+        T::Blinds => new.reveal = (e, Reveal::Blinds),
+        T::Doors => new.reveal = (e, Reveal::Doors),
+        T::Slide | T::Cover => new.x += 1.0 - e,
+        T::SlideUp => new.y += 1.0 - e,
+        T::Drop => new.y -= 1.0 - bounce(p),
+        T::Whip => {
+            new.x += 1.0 - e;
+            new.blur += mid * 0.8;
+        }
+        T::Squeeze => {
+            new.stretch *= e.max(0.001);
+            new.x += 0.5 * (1.0 - e);
+        }
+        T::Zoom => {
+            new.opacity *= p;
+            new.scale *= 0.7 + 0.3 * Ease::Out.apply(p);
+        }
+        T::Punch => {
+            new.opacity *= half;
+            new.scale *= 1.0 + (1.0 - e);
+            new.blur += mid * 0.6;
+        }
+        T::Spin => {
+            new.opacity *= half;
+            new.rotation -= 180.0 * (1.0 - e);
+            new.scale *= 0.4 + 0.6 * e;
+        }
+        T::Flip => new.stretch *= (-(p * std::f64::consts::PI).cos()).max(0.0),
+        T::Glitch => {
+            new.opacity *= half;
+            new.glitch += mid;
+        }
+        T::Mosaic => {
+            new.opacity *= half;
+            new.mosaic += mid;
+        }
+        T::Strobe => new.opacity *= if p > 0.85 || (p * 10.0) as u32 % 2 == 1 { 1.0 } else { 0.0 },
+    }
+    let Some(old) = old else { return };
+    match kind {
+        T::DipToBlack => old.opacity *= (1.0 - p * 2.0).max(0.0),
+        T::DipToWhite => old.flash = (p * 2.0).min(1.0),
+        T::Blur => old.blur += 1.5 * e,
+        T::Slide => old.x -= e,
+        T::SlideUp => old.y -= e,
+        T::Whip => {
+            old.x -= e;
+            old.blur += mid * 0.8;
+        }
+        T::Squeeze => {
+            old.stretch *= (1.0 - e).max(0.001);
+            old.x -= 0.5 * e;
+        }
+        T::Zoom => old.scale *= 1.0 + 0.4 * p,
+        T::Punch => {
+            old.scale *= 1.0 + 1.5 * e;
+            old.blur += mid * 0.6;
+        }
+        T::Spin => {
+            old.rotation += 180.0 * e;
+            old.scale *= 1.0 - 0.6 * e;
+            old.opacity *= 1.0 - half;
+        }
+        T::Flip => {
+            old.stretch *= (p * std::f64::consts::PI).cos().max(0.0);
+            new.opacity *= half;
+        }
+        T::Glitch => old.glitch += mid,
+        T::Mosaic => old.mosaic += mid,
+        _ => {}
     }
 }
 
@@ -715,7 +1046,13 @@ mod tests {
     #[test]
     fn old_projects_still_open() {
         let mut v = serde_json::to_value(project()).unwrap();
-        v["tracks"][0]["clips"][0]["speed"] = 2.0.into();
+        let c = v["tracks"][0]["clips"][0].as_object_mut().unwrap();
+        c.insert("speed".into(), 2.0.into());
+        for new in ["enter", "leave", "cycle", "voice", "pitch", "denoise"] {
+            c.remove(new);
+        }
+        c["look"].as_object_mut().unwrap().retain(|k, _| k == "blur" || k == "blend");
+        v.as_object_mut().unwrap().retain(|k, _| !k.starts_with("background"));
         let p: Project = serde_json::from_value(v).unwrap();
         assert_eq!(p.tracks[0].clips[0].speed, Anim::new(2.0));
     }
