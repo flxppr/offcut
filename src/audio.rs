@@ -45,6 +45,7 @@ pub fn mix(p: &Project, from: f64, first: usize, c: &mut Command) -> String {
                     f += &format!("{}concat=n={k}:v=0:a=1", (0..k).map(|j| format!("[p{n}_{j}]")).collect::<String>());
                 }
             }
+            f += &voiced(clip);
             f += &format!(",volume='{}':eval=frame", volume_expr(&clip.volume, skip));
             let intro = clip.transition.map_or(0.0, |t| t.dur).max(clip.fade_in);
             // Only fades that have not finished by now; one cut in half starts part-way up.
@@ -66,6 +67,36 @@ pub fn mix(p: &Project, from: f64, first: usize, c: &mut Command) -> String {
         "{chains}anullsrc=r=48000:cl=stereo,atrim=0:{total:.6}[quiet];\n\
          {labels}amix=inputs={count}:normalize=0:duration=first,alimiter=limit=0.98:level=0[mix]"
     )
+}
+
+/// What is done to the sound of a clip itself, as more filters.
+fn voiced(c: &Clip) -> String {
+    let mut f = String::new();
+    if c.denoise {
+        f += ",afftdn=nr=18:nf=-35";
+    }
+    let (steps, more) = match c.voice {
+        None => (0.0, ""),
+        Some(Voice::Chipmunk) => (9.0, ""),
+        Some(Voice::High) => (4.0, ""),
+        Some(Voice::Low) => (-4.0, ""),
+        Some(Voice::Monster) => (-9.0, ",acrusher=bits=10:mix=0.3,bass=g=6"),
+        // Every part of the sound in step with the others makes it buzz on one note.
+        Some(Voice::Robot) => (0.0, ",afftfilt=real='hypot(re,im)':imag='0':win_size=512:overlap=0.75,volume=1.6"),
+        Some(Voice::Echo) => (0.0, ",aecho=0.8:0.75:320|640:0.45|0.25"),
+        Some(Voice::Hall) => (0.0, ",aecho=0.85:0.8:37|61|97|149:0.4|0.32|0.25|0.2"),
+        Some(Voice::Phone) => (0.0, ",highpass=f=450,highpass=f=450,lowpass=f=3000,lowpass=f=3000,acrusher=bits=8:mix=0.4"),
+        Some(Voice::Megaphone) => (0.0, ",highpass=f=700,lowpass=f=4500,acrusher=bits=6:mix=0.5,volume=1.5,aecho=0.9:0.5:60:0.3"),
+        Some(Voice::Underwater) => (-2.0, ",lowpass=f=500,lowpass=f=700,vibrato=f=4:d=0.4,volume=1.8"),
+        Some(Voice::Alien) => (5.0, ",vibrato=f=14:d=0.7,flanger=delay=4:depth=4:speed=1.5"),
+    };
+    let steps = steps + c.pitch;
+    if steps != 0.0 {
+        // Played faster or slower to change the pitch, then put back to its own length.
+        let k = 2f64.powf(steps / 12.0);
+        f += &format!(",asetrate={:.0},aresample=48000{}", 48000.0 * k, tempo(1.0 / k));
+    }
+    f + more
 }
 
 /// atempo goes as low as half speed, so slower needs several in a row.
@@ -349,6 +380,23 @@ mod tests {
             assert!((found_gap - gap).abs() < 0.005, "{bpm}: gap {found_gap}, not {gap}");
         }
         assert!(beats(&vec![0; WAVE_RATE * 30]).is_empty(), "silence has no beats");
+    }
+
+    #[test]
+    fn every_voice_works_and_keeps_its_length() {
+        let mut c = Clip::new(1, Source::Media(1), 0.0, 2.0);
+        c.denoise = true;
+        for v in Voice::ALL {
+            c.voice = Some(*v);
+            let f = format!("sine=f=300:r=48000:d=2,aformat=sample_fmts=fltp:channel_layouts=stereo{}", voiced(&c));
+            let out = command("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", &f, "-f", "s16le", "-ac", "1", "pipe:1"]).output().unwrap();
+            assert!(out.status.success(), "{v:?}: {}", String::from_utf8_lossy(&out.stderr));
+            let secs = out.stdout.len() as f64 / 2.0 / 48000.0;
+            // Echoes ring on a little.
+            assert!(secs > 1.8 && secs < 3.0, "{v:?} lasts {secs}");
+            let loud = out.stdout.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b).unsigned_abs()).max().unwrap();
+            assert!(loud > 200, "{v:?} is silent");
+        }
     }
 
     #[test]
