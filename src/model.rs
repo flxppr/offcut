@@ -1005,6 +1005,50 @@ impl Project {
         self.tracks[ti].insert(right);
         Some(new)
     }
+    /// Makes a sound quieter wherever something on another track can be heard.
+    pub fn quieten(&mut self, id: u64) -> usize {
+        const RAMP: f64 = 0.3;
+        const LOW: f64 = 0.25;
+        let Some((ti, ci)) = self.find(id) else { return 0 };
+        let c = &self.tracks[ti].clips[ci];
+        let (start, dur) = (c.start, c.dur);
+        let heard = |c: &&Clip| !c.muted && c.volume.at(0.0) > 0.0 && self.media_of(c).is_some_and(|m| m.has_audio);
+        let others = self.tracks.iter().enumerate().filter(|(i, t)| *i != ti && !t.muted).flat_map(|(_, t)| &t.clips).filter(heard);
+        let mut spans: Vec<(f64, f64)> = others.map(|c| (c.start - start, c.end() - start)).filter(|s| s.1 > 0.0 && s.0 < dur).collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Short pauses stay quiet, or it would pump up and down.
+        spans.dedup_by(|b, a| {
+            let close = b.0 - a.1 < RAMP * 3.0;
+            if close {
+                a.1 = a.1.max(b.1);
+            }
+            close
+        });
+        if spans.is_empty() {
+            return 0;
+        }
+        let full = c.volume.at(0.0);
+        let mut v = Anim::new(full);
+        for &(a, b) in &spans {
+            for (t, to) in [(a - RAMP, full), (a, full * LOW), (b, full * LOW), (b + RAMP, full)] {
+                if (0.0..=dur).contains(&t) {
+                    v.put_key(t, to, 1e-3);
+                }
+            }
+        }
+        // It may start or end in the middle of one.
+        if let Some(i) = v.keys.first().filter(|k| k.t > 0.0).map(|k| k.v)
+            && spans.first().is_some_and(|s| s.0 < 0.0)
+        {
+            v.put_key(0.0, i, 1e-3);
+        }
+        if v.keys.is_empty() {
+            v.base = full * LOW;
+        }
+        let n = spans.len();
+        self.tracks[ti].clips[ci].volume = v;
+        n
+    }
     /// Cuts a clip on every beat that is marked anywhere. Says into how many pieces.
     pub fn cut_on_beats(&mut self, id: u64) -> usize {
         let Some(c) = self.clip(id) else { return 0 };
@@ -1503,6 +1547,27 @@ mod tests {
         p.clip_mut(2).unwrap().transition = Some(Transition::new(TransitionKind::Wipe, 0.5));
         p.split(2, 1.2).unwrap();
         assert!((p.clip(2).unwrap().transition.unwrap().dur - 0.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn music_gets_out_of_the_way() {
+        let mut p = project(); // a clip with sound from 1 to 5
+        p.tracks[2].insert(Clip::new(8, Source::Media(1), 0.0, 10.0));
+        p.clip_mut(8).unwrap().volume.base = 0.8;
+        assert_eq!(p.quieten(8), 1);
+        let v = &p.clip(8).unwrap().volume;
+        for (t, want) in [(0.0, 0.8), (0.6, 0.8), (1.0, 0.2), (3.0, 0.2), (5.0, 0.2), (5.4, 0.8), (9.0, 0.8)] {
+            assert!((v.at(t) - want).abs() < 1e-6, "{t}: {}", v.at(t));
+        }
+        // Over all of it.
+        let mut p = project();
+        p.tracks[2].insert(Clip::new(8, Source::Media(1), 2.0, 1.0));
+        p.quieten(8);
+        assert_eq!(p.clip(8).unwrap().volume.at(0.5), 0.25);
+        // Nothing else to hear.
+        p.clip_mut(2).unwrap().muted = true;
+        p.clip_mut(8).unwrap().volume = Anim::new(1.0);
+        assert_eq!((p.quieten(8), p.clip(8).unwrap().volume.at(0.5)), (0, 1.0));
     }
 
     #[test]

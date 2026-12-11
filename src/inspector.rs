@@ -73,6 +73,7 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
     let frame = app.project.frame();
     let mut find_beats = false;
     let mut follow = false;
+    let mut quieten = false;
     let mut bake = None;
     let crossing = c.transition;
     // Everything below changes the look as it is at this moment.
@@ -207,6 +208,7 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
                         }
                     }
                 });
+                quieten = ui.button("Quieter under other sounds").on_hover_text("For music: turns it down wherever a clip on another track can be heard").clicked();
             });
             fade(ui, &mut c);
             section(ui, "Voice", true, |ui| {
@@ -313,6 +315,9 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
     }
     if let Some(what) = bake {
         app.bake(id, what);
+    }
+    if quieten {
+        app.quieten(id);
     }
     if follow {
         app.follow(id);

@@ -369,6 +369,12 @@ impl App {
             ctx.request_repaint();
         });
     }
+    pub fn quieten(&mut self, id: u64) {
+        match self.project.quieten(id) {
+            0 => self.say("Nothing on the other tracks can be heard during this one."),
+            _ => self.say("Done. Move the diamonds on it to change where it gets quieter."),
+        }
+    }
     pub fn cut_on_beats(&mut self, id: u64) {
         match self.project.cut_on_beats(id) {
             0 | 1 => self.say("There are no beats to cut on. Select the music and use Mark beats, in its Sound tab."),

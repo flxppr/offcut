@@ -15,7 +15,7 @@ A small, fast video editor in Rust. One 11 MB program, no account, no cloud, no 
 - **Animation:** ways in, ways out and loops for anything on screen
 - **Text:** 18 styles with glow, outline, shading and boxes, any installed font, typewriter, SRT captions
 - **Stickers:** emoji in colour, shapes and backgrounds
-- **Sound:** 20 sound effects, 11 voice changers, noise removal, recording, beat marks, and cutting a clip on every beat
+- **Sound:** 20 sound effects, 11 voice changers, noise removal, recording, music that gets out of the way, beat marks, and cutting a clip on every beat
 - **Speed:** from 0.05× to 100×, with ready-made curves and smooth slow motion
 - **Picture:** motion tracking, green screen, masks, crop, blend modes, stabilizing, adjustment layers, blurred backgrounds
 - **Export:** MP4 up to 4K and 60 fps, on the graphics card where there is one, GIF, MP3 or a single frame
