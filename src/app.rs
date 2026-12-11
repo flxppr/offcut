@@ -2,10 +2,14 @@
 use crate::audio::{self, Player};
 use crate::bake::{self, Bake};
 use crate::captions;
+use crate::icons;
+use crate::library::{self, Gallery, Pick, Tab};
 use crate::export::{self, Progress, Settings};
 use crate::ffmpeg;
 use crate::model::*;
+use crate::presets;
 use crate::render::{Compositor, layer_size};
+use crate::sounds::{self, Recorder};
 use crate::{inspector, text, timeline};
 use eframe::egui::{self, Align2, Color32, FontId, Key as K, Modifiers, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use std::collections::HashMap;
@@ -35,6 +39,8 @@ enum Msg {
     Beats(u64, Vec<f64>),
     /// For the clip that started at this second of this file.
     Baked(u64, u64, f64, Result<Media, String>),
+    /// A frozen picture, for this clip at this second of the timeline.
+    Frozen(u64, f64, Result<Media, String>),
     Encoders(Vec<(&'static str, &'static str)>),
     Exported(Result<PathBuf, String>),
     Trouble(String),
@@ -45,9 +51,12 @@ enum Job {
     Examine(Media),
     Beats(u64, PathBuf),
     Bake(u64, Media, f64, f64, Bake),
+    Freeze(u64, f64, Media, f64),
 }
 
 struct ExportForm {
+    /// mp4, gif or mp3.
+    kind: &'static str,
     /// Length of the short side.
     size: u32,
     encoder: String,
@@ -85,6 +94,16 @@ pub struct App {
     preview: Option<(egui::TextureId, eframe::wgpu::Texture)>,
     /// The clip being moved on the picture, and where it was.
     preview_drag: Option<(u64, f64, f64)>,
+
+    pub tab: Tab,
+    pub shapes: bool,
+    pub side: inspector::Side,
+    /// Tiles for the library, and for the animations on the right.
+    pub gallery: Option<Gallery>,
+    pub moves: Option<Gallery>,
+    /// Which animations are listed: in, out or loops.
+    pub shown_moves: u8,
+    pub recorder: Option<Recorder>,
 
     pub sketches: HashMap<PathBuf, Sketch>,
     jobs: Sender<Job>,
@@ -135,6 +154,13 @@ impl App {
             view: Default::default(),
             preview_height: 540,
             comp: Compositor::new(gpu.device.clone(), gpu.queue.clone()),
+            gallery: Some(Gallery::new(gpu.clone())),
+            moves: Some(Gallery::new(gpu.clone())),
+            tab: Tab::Media,
+            shapes: false,
+            side: inspector::Side::Picture,
+            shown_moves: 0,
+            recorder: None,
             gpu,
             preview: None,
             preview_drag: None,
@@ -248,15 +274,16 @@ impl App {
 
     // ---- media ----
 
-    fn import(&mut self, files: Vec<PathBuf>, to_timeline: bool) {
-        self.drop_at = self.playhead;
+    /// Adds files to the project, and to the timeline when there is a place for them.
+    fn import(&mut self, files: Vec<PathBuf>, at: Option<f64>) {
+        self.drop_at = at.unwrap_or(0.0);
         for f in files {
             if f.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt")) {
                 self.import_captions(&f);
                 continue;
             }
             self.busy += 1;
-            self.jobs.send(Job::Import(f, to_timeline)).ok();
+            self.jobs.send(Job::Import(f, at.is_some())).ok();
         }
     }
     fn examine(&mut self, m: Media) {
@@ -281,7 +308,7 @@ impl App {
         }
     }
     /// Puts the lines of a caption file on a track of their own.
-    fn import_captions(&mut self, file: &Path) {
+    pub fn import_captions(&mut self, file: &Path) {
         let lines = std::fs::read(file).map(|b| captions::parse(&String::from_utf8_lossy(&b))).unwrap_or_default();
         if lines.is_empty() {
             return self.say(format!("No captions found in {}", file.display()));
@@ -330,9 +357,10 @@ impl App {
         self.place(clip, if m.kind == MediaKind::Audio { TrackKind::Audio } else { TrackKind::Video }, track);
         end
     }
-    fn add_text(&mut self) {
-        let font = self.default_font();
-        let clip = Clip::new(self.project.new_id(), Source::Text(Text { font, ..Default::default() }), self.project.snap(self.playhead), 3.0);
+    /// Adds something in front of everything else, and selects it.
+    fn add_on_top(&mut self, what: Source, t: f64, dur: f64) -> u64 {
+        let clip = Clip::new(self.project.new_id(), what, self.project.snap(t), dur);
+        let id = clip.id;
         // In front of everything else on screen.
         let top = self.project.tracks.iter().rposition(|t| t.kind == TrackKind::Video && !t.clips.is_empty()).unwrap_or(0);
         let fits = |t: &Track| t.kind == TrackKind::Video && !t.locked && t.is_free(clip.start, clip.end(), None);
@@ -341,6 +369,250 @@ impl App {
             self.project.tracks.len() - 1
         });
         self.place(clip, TrackKind::Video, Some(at));
+        id
+    }
+
+    // ---- the library ----
+
+    /// Uses something from the library: on a clip it was dropped on, or else on what is selected.
+    pub fn apply(&mut self, pick: &Pick, onto: Option<u64>, t: f64) {
+        let on: Vec<u64> = onto.map_or(self.selection.clone(), |id| vec![id]);
+        let visible = |id: &u64| self.project.find(*id).is_some_and(|(i, _)| self.project.tracks[i].kind == TrackKind::Video && !self.project.tracks[i].locked);
+        let on: Vec<u64> = on.into_iter().filter(visible).collect();
+        match pick {
+            Pick::Text(i) => {
+                let (_, font, style) = presets::text_styles().swap_remove(*i);
+                let font = library::font_file(self.fonts.get().map_or(&[], |f| f.as_slice()), font);
+                let words = on.first().copied().filter(|id| matches!(self.project.clip(*id).map(|c| &c.source), Some(Source::Text(_))));
+                let id = words.unwrap_or_else(|| self.add_on_top(Source::Text(Text::default()), t, 3.0));
+                if let Some(Clip { source: Source::Text(x), .. }) = self.project.clip_mut(id) {
+                    *x = Text { content: x.content.clone(), size: x.size, align: x.align, font, ..style };
+                }
+                self.side = inspector::Side::Picture;
+            }
+            Pick::Sticker(s) => _ = self.add_on_top(Source::Sticker(s.to_string()), t, 3.0),
+            Pick::Shape(i) => {
+                let (_, aspect, round) = presets::SHAPES[*i];
+                let id = self.add_on_top(Source::Fill(Fill { top: [255; 4], bottom: [255; 4], aspect: Some(aspect) }), t, 3.0);
+                self.project.clip_mut(id).unwrap().look.corner = round;
+            }
+            Pick::Fill(i) => {
+                // Behind everything, on a track of its own if need be.
+                let clip = Clip::new(self.project.new_id(), Source::Fill(presets::fills()[*i].1), self.project.snap(t), 4.0);
+                if !self.project.tracks[0].is_free(clip.start, clip.end(), None) || self.project.tracks[0].locked || self.project.tracks[0].kind != TrackKind::Video {
+                    self.project.tracks.insert(0, Track::new(TrackKind::Video));
+                }
+                self.place(clip, TrackKind::Video, Some(0));
+            }
+            Pick::Adjust => {
+                self.add_on_top(Source::Adjust, t, 4.0);
+                self.side = inspector::Side::Look;
+            }
+            Pick::Effect(kind) => {
+                let adding = on.is_empty();
+                for id in self.or_layer(on, t) {
+                    let list = &mut self.project.clip_mut(id).unwrap().look.effects;
+                    match list.iter().position(|e| e.kind == *kind) {
+                        Some(i) if !adding => _ = list.remove(i),
+                        _ if list.len() < EFFECTS => list.push(Effect { kind: *kind, amount: 0.6, speed: 1.0 }),
+                        _ => self.say(format!("A clip can have {EFFECTS} effects. Take one off first, in the Look tab.")),
+                    }
+                }
+                self.side = inspector::Side::Look;
+            }
+            Pick::Filter(name) => {
+                if name.is_none() && on.is_empty() {
+                    return;
+                }
+                for id in self.or_layer(on, t) {
+                    self.project.clip_mut(id).unwrap().look.filter = name.map(|n| Filter { name: n.into(), amount: 0.8 });
+                }
+                self.side = inspector::Side::Look;
+            }
+            Pick::Transition(kind) => {
+                let on = if on.is_empty() { self.nearest_cut(t).into_iter().collect() } else { on };
+                if on.is_empty() {
+                    self.say("There is no cut to put it on yet. Put two clips next to each other.");
+                }
+                for id in &on {
+                    let c = self.project.clip_mut(*id).unwrap();
+                    c.transition = kind.map(|kind| Transition { kind, dur: c.transition.map_or(0.6, |t| t.dur).min(c.dur) });
+                }
+                self.selection = on;
+                self.side = inspector::Side::Motion;
+            }
+            Pick::Sound(i) => match sounds::file(*i, &made_dir()) {
+                Ok(f) => self.import(vec![f], Some(t)),
+                Err(e) => self.say(e),
+            },
+        }
+    }
+    /// These clips, or a new layer over everything when there are none.
+    fn or_layer(&mut self, on: Vec<u64>, t: f64) -> Vec<u64> {
+        if on.is_empty() { vec![self.add_on_top(Source::Adjust, t, 4.0)] } else { on }
+    }
+    /// Clips that follow straight on from another, on tracks that can be seen.
+    fn cuts(&self) -> Vec<(u64, f64)> {
+        let tracks = self.project.tracks.iter().filter(|t| t.kind == TrackKind::Video && !t.locked);
+        tracks.flat_map(|t| t.clips.windows(2)).filter(|w| (w[0].end() - w[1].start).abs() < 1e-3).map(|w| (w[1].id, w[1].start)).collect()
+    }
+    fn nearest_cut(&self, t: f64) -> Option<u64> {
+        self.cuts().into_iter().min_by(|a, b| (a.1 - t).abs().total_cmp(&(b.1 - t).abs())).map(|c| c.0)
+    }
+    pub fn transition_everywhere(&mut self, t: Transition) {
+        for (id, _) in self.cuts() {
+            let c = self.project.clip_mut(id).unwrap();
+            c.transition = Some(Transition { dur: t.dur.min(c.dur), ..t });
+        }
+    }
+    /// Plays a sound effect without adding it.
+    pub fn listen(&mut self, i: usize) {
+        let m = match sounds::file(i, &made_dir()).and_then(|f| ffmpeg::probe(&f, 1)) {
+            Ok(m) => m,
+            Err(e) => return self.say(e),
+        };
+        self.pause();
+        let mut p = Project::default();
+        p.tracks[2].insert(Clip::new(2, Source::Media(1), 0.0, m.duration));
+        p.media.push(m);
+        self.player.play(&p, 0.0);
+    }
+    /// Starts recording the microphone, or stops and puts what it heard on the timeline.
+    pub fn record(&mut self) {
+        let Some(r) = self.recorder.take() else {
+            match Recorder::start(self.playhead) {
+                Ok(r) => {
+                    self.recorder = Some(r);
+                    if !self.playing && self.playhead < self.project.duration() {
+                        self.toggle_play();
+                    }
+                }
+                Err(e) => self.say(format!("Cannot record: {e}")),
+            }
+            return;
+        };
+        self.pause();
+        let at = r.at;
+        match r.finish(&made_dir()) {
+            Ok(f) => self.import(vec![f], Some(at)),
+            Err(e) => self.say(format!("Nothing was recorded: {e}")),
+        }
+    }
+
+    // ---- the toolbar ----
+
+    /// The clip to work on: the selected one, or else the front one under the playhead.
+    fn focus(&self) -> Option<&Clip> {
+        let picked = self.selection.first().and_then(|id| self.project.clip(*id));
+        let under = || self.project.layers(self.playhead + 1e-6).last().map(|l| l.clip);
+        picked.or_else(under).filter(|c| !self.locked(c.id))
+    }
+    fn freeze(&mut self) {
+        let t = self.project.snap(self.playhead);
+        // The selected video, or else the one in front.
+        let here: Vec<&Clip> = self.project.layers(t + 1e-6).into_iter().map(|l| l.clip).filter(|c| c.start <= t && c.end() > t && !self.locked(c.id)).collect();
+        let mut videos = here.into_iter().rev().filter_map(|c| Some((c, self.project.media_of(c).filter(|m| m.kind == MediaKind::Video)?))).collect::<Vec<_>>();
+        videos.sort_by_key(|(c, _)| !self.selection.contains(&c.id));
+        let Some((c, m)) = videos.first() else { return self.say("Put the playhead on a video first.") };
+        let job = Job::Freeze(c.id, t, (*m).clone(), c.src_at(t - c.start));
+        self.busy += 1;
+        self.jobs.send(job).ok();
+    }
+    /// Cuts the clip open and holds the picture for three seconds.
+    fn hold(&mut self, clip: u64, t: f64, mut m: Media) {
+        const LENGTH: f64 = 3.0;
+        let Some((ti, _)) = self.project.find(clip) else { return };
+        m.id = self.project.new_id();
+        let mut held = self.project.clip(clip).unwrap().clone();
+        let local = t - held.start;
+        self.project.split(clip, t);
+        held.id = self.project.new_id();
+        held.source = Source::Media(m.id);
+        (held.start, held.dur, held.src_in) = (t, LENGTH, 0.0);
+        held.anims_mut().into_iter().for_each(|a| *a = Anim::new(a.at(local)));
+        held.speed = Anim::new(1.0);
+        (held.transition, held.enter, held.leave) = (None, None, None);
+        (held.fade_in, held.fade_out) = (0.0, 0.0);
+        held.beats.clear();
+        let track = &mut self.project.tracks[ti];
+        track.clips.iter_mut().filter(|c| c.start >= t - 1e-6).for_each(|c| c.start += LENGTH);
+        self.selection = vec![held.id];
+        track.insert(held);
+        self.project.media.push(m.clone());
+        self.examine(m);
+    }
+    /// Puts a video's sound on a track of its own.
+    fn detach(&mut self) {
+        let Some(c) = self.focus().filter(|c| !c.muted && self.project.media_of(c).is_some_and(|m| m.has_audio && m.kind == MediaKind::Video)).cloned() else {
+            return self.say("Select a video with sound first.");
+        };
+        let sound = Clip { id: self.project.new_id(), look: Look::default(), enter: None, leave: None, cycle: None, transition: None, ..c.clone() };
+        self.project.clip_mut(c.id).unwrap().muted = true;
+        self.place(sound, TrackKind::Audio, None);
+    }
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let some = !self.selection.is_empty();
+            let any = self.project.duration() > 0.0;
+            if icons::button(ui, icons::UNDO, "Undo (Ctrl Z)", !self.undo.is_empty() || self.project != self.settled, false) {
+                self.step(true);
+            }
+            if icons::button(ui, icons::REDO, "Redo (Ctrl Y)", !self.redo.is_empty(), false) {
+                self.step(false);
+            }
+            ui.separator();
+            if icons::button(ui, icons::SPLIT, "Split (S)", any, false) {
+                self.split();
+            }
+            if icons::button(ui, icons::TRIM_LEFT, "Cut off everything before the playhead (Q)", any, false) {
+                self.trim_to_playhead(true);
+            }
+            if icons::button(ui, icons::TRIM_RIGHT, "Cut off everything after the playhead (W)", any, false) {
+                self.trim_to_playhead(false);
+            }
+            if icons::button(ui, icons::DELETE, "Delete", some, false) {
+                self.delete(false);
+            }
+            ui.separator();
+            if icons::button(ui, icons::FREEZE, "Freeze the picture here", any, false) {
+                self.freeze();
+            }
+            if icons::button(ui, icons::REVERSE, "Reverse", any, false)
+                && let Some(id) = self.focus().map(|c| c.id)
+            {
+                self.bake(id, Bake::Reverse);
+            }
+            if icons::button(ui, icons::MIRROR, "Mirror", any, false)
+                && let Some(id) = self.focus().map(|c| c.id)
+            {
+                let look = &mut self.project.clip_mut(id).unwrap().look;
+                look.flip_h = !look.flip_h;
+            }
+            if icons::button(ui, icons::ROTATE, "Turn a quarter", any, false)
+                && let Some(id) = self.focus().map(|c| c.id)
+            {
+                let a = &mut self.project.clip_mut(id).unwrap().rotation;
+                a.base = (a.base + 90.0) % 360.0;
+                a.keys.iter_mut().for_each(|k| k.v += 90.0);
+            }
+            if icons::button(ui, icons::DETACH, "Put the sound on its own track", any, false) {
+                self.detach();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(6.0);
+                let zoom = egui::Slider::new(&mut self.view.zoom, 4.0..=600.0).logarithmic(true).show_value(false);
+                ui.add(zoom).on_hover_text("Zoom (Ctrl wheel)");
+                if icons::button(ui, icons::FIT, "Show the whole timeline", any, false) {
+                    self.view.fit(self.project.duration());
+                }
+                icons::button(ui, icons::MAGNET, "Snap to edges and beats", true, self.view.snap).then(|| self.view.snap = !self.view.snap);
+                let on = self.recorder.is_some();
+                if icons::button(ui, icons::MICROPHONE, if on { "Stop recording" } else { "Record your voice" }, true, on) {
+                    self.record();
+                }
+            });
+        });
     }
 
     fn receive(&mut self, ctx: &egui::Context) {
@@ -399,6 +671,13 @@ impl App {
                             self.say("Done");
                         }
                         None => self.say("The clip changed while that was running, so it was left alone."),
+                    }
+                }
+                Msg::Frozen(clip, t, r) => {
+                    self.busy -= 1;
+                    match r {
+                        Ok(m) => self.hold(clip, t, m),
+                        Err(e) => self.say(format!("Could not freeze it: {e}")),
                     }
                 }
                 Msg::Encoders(e) if e.is_empty() => {}
@@ -565,7 +844,7 @@ impl App {
             self.ask_then(ctx, Then::Open(Some(p.clone())));
         } else if !dropped.is_empty() {
             let on_timeline = pos.is_some_and(|p| self.view.lanes.contains(p));
-            self.import(dropped, on_timeline);
+            self.import(dropped, on_timeline.then_some(self.playhead));
         }
         if ctx.egui_wants_keyboard_input() || self.export.is_some() || self.asking.is_some() {
             return;
@@ -656,7 +935,7 @@ impl App {
 
     fn pick_files(&mut self) {
         if let Some(f) = rfd::FileDialog::new().pick_files() {
-            self.import(f, false);
+            self.import(f, None);
         }
     }
 
@@ -682,10 +961,20 @@ impl App {
                 if ui.button("Import media…").clicked() {
                     self.pick_files();
                 }
+                if ui.add_enabled(self.project.duration() > 0.0, egui::Button::new("Save this frame…")).clicked()
+                    && let Some(path) = rfd::FileDialog::new().add_filter("Picture", &["png"]).set_file_name("frame.png").save_file()
+                {
+                    let (p, t, tx, device, queue) = (self.project.clone(), self.playhead, self.tx.clone(), self.gpu.device.clone(), self.gpu.queue.clone());
+                    std::thread::spawn(move || {
+                        let path = path.with_extension("png");
+                        let done = export::still(&p, t, &path, &mut Compositor::new(device, queue));
+                        tx.send(Msg::Exported(done.map(|()| path))).ok();
+                    });
+                }
             });
             ui.menu_button("Canvas", |ui| {
                 let p = &mut self.project;
-                let sizes = [("Landscape", 1920, 1080), ("Portrait", 1080, 1920), ("Square", 1080, 1080), ("Feed", 1080, 1350), ("4K", 3840, 2160)];
+                let sizes = [("Landscape", 1920, 1080), ("Portrait", 1080, 1920), ("Square", 1080, 1080), ("Feed", 1080, 1350), ("Classic", 1440, 1080), ("Cinema", 2560, 1080), ("4K", 3840, 2160)];
                 for (name, w, h) in sizes {
                     if ui.radio((p.width, p.height) == (w, h), format!("{name}, {w} × {h}")).clicked() {
                         (p.width, p.height) = (w, h);
@@ -695,28 +984,23 @@ impl App {
                 for fps in [24, 25, 30, 50, 60] {
                     ui.radio_value(&mut p.fps, fps, format!("{fps} frames per second"));
                 }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Background");
+                    ui.color_edit_button_srgb(&mut p.background);
+                    ui.checkbox(&mut p.background_blur, "Blurred picture");
+                });
             });
             ui.menu_button("Preview", |ui| {
                 for h in [360, 540, 720, 1080] {
                     ui.radio_value(&mut self.preview_height, h, format!("{h}p"));
                 }
             });
-            ui.separator();
-            if ui.add_enabled(!self.undo.is_empty() || self.project != self.settled, egui::Button::new("Undo")).clicked() {
-                self.step(true);
-            }
-            if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Redo")).clicked() {
-                self.step(false);
-            }
-            ui.separator();
-            if ui.button("Add text").clicked() {
-                self.add_text();
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let go = egui::Button::new(egui::RichText::new("Export").color(Color32::BLACK)).fill(ACCENT);
                 if ui.add_enabled(self.project.duration() > 0.0, go).clicked() {
                     let size = self.project.height.min(self.project.width);
-                    self.export = Some(ExportForm { size, encoder: self.encoders[0].0.into(), quality: 18, running: None });
+                    self.export = Some(ExportForm { kind: "mp4", size, encoder: self.encoders[0].0.into(), quality: 18, running: None });
                 }
                 let name = self.path.as_ref().and_then(|p| p.file_stem()).map_or("Untitled".into(), |n| n.to_string_lossy().into_owned());
                 ui.weak(if self.unsaved() { format!("{name} (not saved)") } else { name });
@@ -733,7 +1017,7 @@ impl App {
         });
     }
 
-    fn media_list(&mut self, ui: &mut egui::Ui) {
+    pub fn media_list(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.strong("Media");
@@ -832,20 +1116,7 @@ impl App {
         let t = self.playhead.min((self.project.duration() - self.project.frame()).max(0.0));
         if self.export.as_ref().is_none_or(|e| e.running.is_none()) {
             let (tex, loading) = self.comp.render(&self.project, t, w, h, false);
-            if self.preview.as_ref().is_none_or(|(_, old)| old != tex) {
-                let view = tex.create_view(&Default::default());
-                let mut r = self.gpu.renderer.write();
-                let filter = eframe::wgpu::FilterMode::Linear;
-                let id = match &self.preview {
-                    Some((id, _)) => {
-                        r.update_egui_texture_from_wgpu_texture(&self.gpu.device, &view, filter, *id);
-                        *id
-                    }
-                    None => r.register_native_texture(&self.gpu.device, &view, filter),
-                };
-                drop(r);
-                self.preview = Some((id, tex.clone()));
-            }
+            library::show_texture(&self.gpu, &mut self.preview, tex);
             #[cfg(debug_assertions)]
             if self.playing {
                 crate::robot::frame(loading);
@@ -886,6 +1157,8 @@ impl App {
             .project
             .layers(t + 1e-6)
             .iter()
+            // Covers everything, so clicking the picture would never hit anything else.
+            .filter(|l| l.clip.source != Source::Adjust)
             .map(|l| {
                 let pic = self.comp.picture_size(l.clip.id, ch);
                 let (w, h) = layer_size(l, self.project.media_of(l.clip), pic, cw, ch);
@@ -987,14 +1260,30 @@ impl App {
             ((pw * k).round() as u32 & !1, (ph * k).round() as u32 & !1)
         };
         let label = |short: u32| format!("{} × {}", size(short).0, size(short).1);
+        const KINDS: [(&str, &str); 3] = [("mp4", "Video (MP4)"), ("gif", "Moving picture (GIF)"), ("mp3", "Sound only (MP3)")];
+        let before = form.kind;
         egui::Grid::new("export form").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+            ui.label("Kind");
+            let name = KINDS.iter().find(|k| k.0 == form.kind).map_or("", |k| k.1);
+            egui::ComboBox::from_id_salt("kind").width(200.0).selected_text(name).show_ui(ui, |ui| {
+                for (kind, name) in KINDS {
+                    ui.selectable_value(&mut form.kind, kind, name);
+                }
+            });
+            ui.end_row();
+            if form.kind == "mp3" {
+                return;
+            }
             ui.label("Size");
             egui::ComboBox::from_id_salt("size").width(200.0).selected_text(label(form.size)).show_ui(ui, |ui| {
-                for s in [480, 720, 1080, 1440, 2160] {
+                for s in [240, 360, 480, 720, 1080, 1440, 2160] {
                     ui.selectable_value(&mut form.size, s, label(s));
                 }
             });
             ui.end_row();
+            if form.kind == "gif" {
+                return;
+            }
             ui.label("Encoder");
             let name = self.encoders.iter().find(|e| e.0 == form.encoder).map_or("", |e| e.1);
             egui::ComboBox::from_id_salt("encoder").width(200.0).selected_text(name).show_ui(ui, |ui| {
@@ -1012,16 +1301,19 @@ impl App {
             });
             ui.end_row();
         });
+        if form.kind != before {
+            form.size = if form.kind == "gif" { 360 } else { self.project.height.min(self.project.width) };
+        }
         ui.add_space(8.0);
         let mut keep = true;
         ui.horizontal(|ui| {
             if ui.button("Export…").clicked() {
                 let name = self.path.as_ref().and_then(|p| p.file_stem()).map_or("video".into(), |n| n.to_string_lossy().into_owned());
-                let pick = rfd::FileDialog::new().add_filter("MP4 video", &["mp4"]).set_file_name(format!("{name}.mp4")).save_file();
+                let pick = rfd::FileDialog::new().add_filter(form.kind.to_uppercase(), &[form.kind]).set_file_name(format!("{name}.{}", form.kind)).save_file();
                 if let Some(path) = pick {
                     self.pause();
                     let (width, height) = size(form.size);
-                    let s = Settings { path: path.with_extension("mp4"), width, height, encoder: form.encoder.clone(), quality: form.quality };
+                    let s = Settings { path: path.with_extension(form.kind), width, height, encoder: form.encoder.clone(), quality: form.quality };
                     form.running = Some((self.start_export(s, ui.ctx()), Instant::now()));
                 }
             }
@@ -1072,11 +1364,17 @@ impl eframe::App for App {
         if let Some(a) = &self.alarm {
             egui::Panel::top("alarm").show(ui, |ui| ui.colored_label(Color32::from_rgb(255, 110, 90), a));
         }
-        egui::Panel::bottom("timeline").resizable(true).default_size(270.0).size_range(120.0..=600.0).show(ui, |ui| timeline::show(self, ui));
-        egui::Panel::left("media").resizable(true).default_size(230.0).size_range(160.0..=400.0).show(ui, |ui| self.media_list(ui));
-        egui::Panel::right("inspector").resizable(true).default_size(290.0).size_range(240.0..=420.0).show(ui, |ui| inspector::show(self, ui));
+        egui::Panel::bottom("timeline").resizable(true).default_size(290.0).size_range(140.0..=600.0).show(ui, |ui| {
+            self.toolbar(ui);
+            timeline::show(self, ui);
+        });
+        egui::Panel::left("media").resizable(true).default_size(310.0).size_range(200.0..=520.0).show(ui, |ui| library::show(self, ui));
+        egui::Panel::right("inspector").resizable(true).default_size(310.0).size_range(260.0..=460.0).show(ui, |ui| inspector::show(self, ui));
         egui::CentralPanel::no_frame().show(ui, |ui| self.preview(ui));
         self.windows(&ctx);
+        if egui::DragAndDrop::has_any_payload(&ctx) {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
         self.settle(&ctx);
         self.autosave();
     }
@@ -1099,10 +1397,10 @@ fn export_progress(ui: &mut egui::Ui, progress: &Progress, since: Instant) {
 fn sound(p: &Project) -> impl PartialEq + use<> {
     let heard = |c: &Clip| {
         let source = match &c.source {
-            Source::Text(_) => Source::Text(Text::default()), // words make no sound
-            s => s.clone(),
+            Source::Media(id) => Some(*id),
+            _ => None, // makes no sound
         };
-        (source, [c.start, c.dur, c.src_in, c.fade_in, c.fade_out], c.speed.clone(), c.volume.clone(), c.muted, c.transition)
+        (source, [c.start, c.dur, c.src_in, c.fade_in, c.fade_out], c.speed.clone(), c.volume.clone(), c.muted, c.transition, (c.voice, c.pitch, c.denoise))
     };
     p.tracks.iter().map(|t| (t.muted, t.clips.iter().map(heard).collect::<Vec<_>>())).collect::<Vec<_>>()
 }
@@ -1122,11 +1420,14 @@ fn worker(todo: Receiver<Job>, out: Sender<Msg>, ctx: egui::Context) {
             Job::Bake(clip, m, from, len, what) => {
                 let (out, ctx) = (out.clone(), ctx.clone());
                 std::thread::spawn(move || {
-                    let dir = data_dir().unwrap_or_else(std::env::temp_dir).join("made");
-                    let made = bake::run(&m, from, len, what, &dir).and_then(|f| ffmpeg::probe(&f, 0));
+                    let made = bake::run(&m, from, len, what, &made_dir()).and_then(|f| ffmpeg::probe(&f, 0));
                     out.send(Msg::Baked(clip, m.id, from, made)).ok();
                     ctx.request_repaint();
                 });
+            }
+            Job::Freeze(clip, t, m, at) => {
+                let still = bake::still(&m, at, &made_dir()).and_then(|f| ffmpeg::probe(&f, 0));
+                out.send(Msg::Frozen(clip, t, still)).ok();
             }
             // Slow, so it must not hold up the next import.
             Job::Examine(m) => {
@@ -1162,6 +1463,10 @@ fn data_dir() -> Option<PathBuf> {
     let dir = base.or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))?.join("Offcut");
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir)
+}
+/// Where files the editor makes itself go.
+fn made_dir() -> PathBuf {
+    data_dir().unwrap_or_else(std::env::temp_dir).join("made")
 }
 fn autosave_path() -> Option<PathBuf> {
     Some(data_dir()?.join("autosave.offcut"))

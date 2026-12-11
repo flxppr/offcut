@@ -1,9 +1,20 @@
 //! The panel on the right: everything about the selected clip.
 use crate::app::{ACCENT, App};
 use crate::bake::Bake;
+use crate::library::{self, Gallery};
 use crate::model::*;
+use crate::presets;
 use eframe::egui::{self, Color32, DragValue, Slider, pos2, vec2};
 use std::ops::RangeInclusive;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Side {
+    Picture,
+    Sound,
+    Speed,
+    Motion,
+    Look,
+}
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -64,44 +75,161 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
 
     let name = match (&c.source, &media) {
         (Source::Text(_), _) => "Text".into(),
+        (Source::Sticker(_), _) => "Sticker".into(),
+        (Source::Fill(_), _) => "Shape".into(),
+        (Source::Adjust, _) => "Adjustment layer".into(),
         (_, Some(m)) => m.name(),
         _ => String::new(),
     };
     ui.add(egui::Label::new(egui::RichText::new(name).strong()).truncate());
-    ui.add_space(4.0);
+    ui.add_space(2.0);
 
-    if let Source::Text(x) = &mut c.source {
-        text(ui, x, app.fonts.get().map_or(&[], |f| f.as_slice()));
-    }
+    let words = matches!(c.source, Source::Text(_));
+    let adjust = c.source == Source::Adjust;
+    let mut tabs = vec![];
     if seen {
-        section(ui, "Position", true, |ui| {
-            let pct = |ui: &mut egui::Ui, name, a: &mut Anim, range, reset| animated(ui, name, a, t, frame, 100.0, "%", range, reset);
-            pct(ui, "X", &mut c.x, -300.0..=300.0, 0.0);
-            pct(ui, "Y", &mut c.y, -300.0..=300.0, 0.0);
-            pct(ui, "Size", &mut c.scale, 1.0..=2000.0, 1.0);
-            pct(ui, "Opacity", &mut c.opacity, 0.0..=100.0, 1.0);
-            animated(ui, "Turn", &mut c.rotation, t, frame, 1.0, "°", -3600.0..=3600.0, 0.0);
-            ui.horizontal(|ui| {
-                ui.toggle_value(&mut c.look.flip_h, "Flip sideways");
-                ui.toggle_value(&mut c.look.flip_v, "Flip over");
-            });
-        });
+        tabs.push((Side::Picture, if words { "Text" } else { "Picture" }));
+    }
+    if heard {
+        tabs.push((Side::Sound, "Sound"));
     }
     if moving {
-        section(ui, "Speed", true, |ui| {
+        tabs.push((Side::Speed, "Speed"));
+    }
+    if seen {
+        tabs.push((Side::Motion, "Animation"));
+        tabs.push((Side::Look, "Look"));
+    }
+    if tabs.is_empty() {
+        return; // its file is gone
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (side, name) in &tabs {
+            ui.selectable_value(&mut app.side, *side, *name);
+        }
+    });
+    ui.separator();
+    let side = if tabs.iter().any(|t| t.0 == app.side) { app.side } else { tabs[0].0 };
+    match side {
+        Side::Picture => {
+            if let Source::Text(x) = &mut c.source {
+                text(ui, x, app.fonts.get().map_or(&[], |f| f.as_slice()));
+            }
+            if let Source::Fill(f) = &mut c.source {
+                row(ui, "Colour", |ui| {
+                    ui.color_edit_button_srgba_unmultiplied(&mut f.top);
+                    ui.weak("to");
+                    ui.color_edit_button_srgba_unmultiplied(&mut f.bottom);
+                });
+            }
+            section(ui, "Position", true, |ui| {
+                let pct = |ui: &mut egui::Ui, name, a: &mut Anim, range, reset| animated(ui, name, a, t, frame, 100.0, "%", range, reset);
+                if !adjust {
+                    pct(ui, "X", &mut c.x, -300.0..=300.0, 0.0);
+                    pct(ui, "Y", &mut c.y, -300.0..=300.0, 0.0);
+                    pct(ui, "Size", &mut c.scale, 1.0..=2000.0, 1.0);
+                    animated(ui, "Turn", &mut c.rotation, t, frame, 1.0, "°", -3600.0..=3600.0, 0.0);
+                }
+                pct(ui, "Opacity", &mut c.opacity, 0.0..=100.0, 1.0);
+                if !adjust {
+                    ui.horizontal(|ui| {
+                        ui.toggle_value(&mut c.look.flip_h, "Flip sideways");
+                        ui.toggle_value(&mut c.look.flip_v, "Flip over");
+                    });
+                    row(ui, "Blend", |ui| {
+                        egui::ComboBox::from_id_salt("blend").selected_text(format!("{:?}", c.look.blend)).show_ui(ui, |ui| {
+                            for b in Blend::ALL {
+                                ui.selectable_value(&mut c.look.blend, b, format!("{b:?}"));
+                            }
+                        });
+                    });
+                }
+            });
+            fade(ui, &mut c);
+            let l = &mut c.look;
+            section(ui, "Crop", false, |ui| {
+                for (i, name) in ["Left", "Top", "Right", "Bottom"].into_iter().enumerate() {
+                    let most = 0.95 - l.crop[(i + 2) % 4]; // leave something to see
+                    slider(ui, name, &mut l.crop[i], 0.0..=most);
+                }
+                slider(ui, "Round corners", &mut l.corner, 0.0..=1.0);
+            });
+            section(ui, "Mask", false, |ui| mask(ui, &mut l.mask));
+            if media.is_some() {
+                section(ui, "Green screen", false, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut l.key_on, "Remove this colour");
+                        ui.color_edit_button_rgb(&mut l.key_color);
+                    });
+                    if l.key_on {
+                        slider(ui, "How much", &mut l.key_tolerance, 0.0..=1.0);
+                        slider(ui, "Soft edge", &mut l.key_softness, 0.0..=0.5);
+                    }
+                });
+            }
+        }
+        Side::Sound => {
+            section(ui, "Volume", true, |ui| {
+                animated(ui, "Volume", &mut c.volume, t, frame, 100.0, "%", 0.0..=400.0, 1.0);
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut c.muted, "Mute");
+                    if ui.button(if c.beats.is_empty() { "Mark beats" } else { "Clear beats" }).clicked() {
+                        if c.beats.is_empty() {
+                            find_beats = true;
+                        } else {
+                            c.beats.clear();
+                        }
+                    }
+                });
+            });
+            fade(ui, &mut c);
+            section(ui, "Voice", true, |ui| {
+                row(ui, "Changer", |ui| {
+                    egui::ComboBox::from_id_salt("voice").selected_text(c.voice.map_or("None", Voice::label)).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut c.voice, None, "None");
+                        for v in Voice::ALL {
+                            ui.selectable_value(&mut c.voice, Some(*v), v.label());
+                        }
+                    });
+                });
+                row(ui, "Pitch", |ui| ui.add(DragValue::new(&mut c.pitch).range(-12.0..=12.0).speed(0.1).max_decimals(1).suffix(" steps")));
+                ui.checkbox(&mut c.denoise, "Take out background noise");
+            });
+        }
+        Side::Speed => {
             let old = c.speed.base;
             let before = c.speed.clone();
             animated(ui, "Speed", &mut c.speed, t, frame, 100.0, "%", 5.0..=10000.0, 1.0);
             if c.speed.keys.is_empty() {
                 ui.horizontal(|ui| {
-                    for s in [0.5, 1.0, 2.0] {
+                    for s in [0.25, 0.5, 1.0, 1.5, 2.0, 4.0] {
                         if ui.button(format!("{s}×")).clicked() {
                             c.speed.base = s;
                         }
                     }
                 });
             }
-            if c.speed != before {
+            let mut curve = None;
+            section(ui, "Curves", true, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("None").clicked() {
+                        curve = Some(&[(0.0, 1.0), (1.0, 1.0)][..]);
+                    }
+                    for (name, points) in presets::SPEED_CURVES {
+                        if curve_button(ui, name, points).clicked() {
+                            curve = Some(points);
+                        }
+                    }
+                });
+            });
+            if let Some(points) = curve {
+                presets::curve_speed(&mut c, points, frame);
+                if points.iter().all(|p| p.1 == 1.0) {
+                    c.speed = Anim::new(1.0);
+                }
+                c.dur = c.dur.min(next - c.start);
+            } else if c.speed != before {
                 let frames = |d: f64| ((d / frame).round() * frame).max(frame);
                 if c.speed.keys.is_empty() && before.keys.is_empty() {
                     // The same piece of the file, played in more or less time.
@@ -115,6 +243,7 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
                 }
             }
             if seen {
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if ui.button("Reverse").on_hover_text("Makes a backwards copy of this piece").clicked() {
                         bake = Some(Bake::Reverse);
@@ -124,68 +253,16 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
                     }
                 });
             }
-        });
-    }
-    if heard {
-        section(ui, "Sound", true, |ui| {
-            animated(ui, "Volume", &mut c.volume, t, frame, 100.0, "%", 0.0..=400.0, 1.0);
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut c.muted, "Mute");
-                if ui.button(if c.beats.is_empty() { "Mark beats" } else { "Clear beats" }).clicked() {
-                    if c.beats.is_empty() {
-                        find_beats = true;
-                    } else {
-                        c.beats.clear();
-                    }
-                }
-            });
-        });
-    }
-    section(ui, "Fade", true, |ui| {
-        let max = c.dur;
-        number(ui, "In", &mut c.fade_in, 0.0..=max, "s");
-        number(ui, "Out", &mut c.fade_out, 0.0..=max, "s");
-    });
-    if seen {
-        section(ui, "Transition from the clip before", false, |ui| transition(ui, &mut c));
-        let l = &mut c.look;
-        section(ui, "Colour", false, |ui| {
-            slider(ui, "Brightness", &mut l.brightness, -1.0..=1.0);
-            slider(ui, "Contrast", &mut l.contrast, -1.0..=1.0);
-            slider(ui, "Saturation", &mut l.saturation, -1.0..=1.0);
-            slider(ui, "Warmth", &mut l.temperature, -1.0..=1.0);
-        });
-        section(ui, "Effects", false, |ui| {
-            slider(ui, "Blur", &mut l.blur, 0.0..=1.0);
-            slider(ui, "Vignette", &mut l.vignette, 0.0..=1.0);
-            slider(ui, "Grain", &mut l.grain, 0.0..=1.0);
-            slider(ui, "Colour split", &mut l.rgb_split, 0.0..=1.0);
-            row(ui, "Blend", |ui| {
-                egui::ComboBox::from_id_salt("blend").selected_text(format!("{:?}", l.blend)).show_ui(ui, |ui| {
-                    for b in Blend::ALL {
-                        ui.selectable_value(&mut l.blend, b, format!("{b:?}"));
-                    }
-                });
-            });
-        });
-        section(ui, "Crop", false, |ui| {
-            for (i, name) in ["Left", "Top", "Right", "Bottom"].into_iter().enumerate() {
-                let most = 0.95 - l.crop[(i + 2) % 4]; // leave something to see
-                slider(ui, name, &mut l.crop[i], 0.0..=most);
+        }
+        Side::Motion => {
+            section(ui, "Transition from the clip before", true, |ui| transition(ui, &mut c));
+            if !adjust {
+                let mut g = app.moves.take().unwrap();
+                motions(ui, &mut g, &mut c, &mut app.shown_moves, words);
+                app.moves = Some(g);
             }
-            slider(ui, "Round corners", &mut l.corner, 0.0..=1.0);
-        });
-        section(ui, "Mask", false, |ui| mask(ui, &mut l.mask));
-        section(ui, "Green screen", false, |ui| {
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut l.key_on, "Remove this colour");
-                ui.color_edit_button_rgb(&mut l.key_color);
-            });
-            if l.key_on {
-                slider(ui, "How much", &mut l.key_tolerance, 0.0..=1.0);
-                slider(ui, "Soft edge", &mut l.key_softness, 0.0..=0.5);
-            }
-        });
+        }
+        Side::Look => look(ui, &mut c.look),
     }
     if let Some(old) = app.project.clip_mut(id)
         && *old != c
@@ -197,6 +274,137 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
     }
     if find_beats {
         app.find_beats(id);
+    }
+}
+
+fn fade(ui: &mut egui::Ui, c: &mut Clip) {
+    section(ui, "Fade", true, |ui| {
+        let max = c.dur;
+        number(ui, "In", &mut c.fade_in, 0.0..=max, "s");
+        number(ui, "Out", &mut c.fade_out, 0.0..=max, "s");
+    });
+}
+
+/// A button with a little graph of the speed on it.
+fn curve_button(ui: &mut egui::Ui, name: &str, points: &[(f64, f64)]) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(84.0, 56.0), egui::Sense::click());
+    let edge = if r.hovered() { Color32::from_gray(150) } else { Color32::from_gray(60) };
+    let p = ui.painter();
+    p.rect(rect, 3.0, Color32::from_gray(20), egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    let graph = egui::Rect::from_min_max(rect.min + vec2(8.0, 8.0), rect.max - vec2(8.0, 20.0));
+    let at = |&(u, v): &(f64, f64)| pos2(graph.left() + graph.width() * u as f32, graph.bottom() - graph.height() * ((v / 0.4).ln() / (5.0f64 / 0.4).ln()) as f32);
+    p.add(egui::Shape::line(points.iter().map(at).collect(), egui::Stroke::new(1.6, ACCENT)));
+    p.text(pos2(rect.center().x, rect.bottom() - 4.0), egui::Align2::CENTER_BOTTOM, name, egui::FontId::proportional(11.5), Color32::from_gray(200));
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    r
+}
+
+fn motions(ui: &mut egui::Ui, g: &mut Gallery, c: &mut Clip, shown: &mut u8, words: bool) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        for (i, name) in ["In", "Out", "Loop"].into_iter().enumerate() {
+            ui.selectable_value(shown, i as u8, name);
+        }
+    });
+    let max = c.dur;
+    if *shown < 2 {
+        let out = *shown == 1;
+        let m = if out { &mut c.leave } else { &mut c.enter };
+        if let Some(m) = m {
+            number(ui, "Lasts", &mut m.dur, 0.05..=max.max(0.05), "s");
+        }
+        let kinds = library::motion_kinds(words);
+        let now = m.map(|m| m.kind);
+        if let Some(i) = g.grid(ui, &format!("motion {out} {words}"), false, || library::motion_tiles(out, words), |i| kinds[i] == now, |_| None) {
+            *m = kinds[i].map(|kind| Motion { kind, dur: m.map_or(if kind == MotionKind::Type { 1.5 } else { 0.5 }, |m| m.dur).min(max) });
+        }
+    } else {
+        if let Some(x) = &mut c.cycle {
+            number(ui, "Speed", &mut x.speed, 0.1..=5.0, "×");
+        }
+        let kinds = library::cycle_kinds();
+        let now = c.cycle.map(|x| x.kind);
+        if let Some(i) = g.grid(ui, &format!("cycle {words}"), false, || library::cycle_tiles(words), |i| kinds[i] == now, |_| None) {
+            c.cycle = kinds[i].map(|kind| Cycle { kind, speed: c.cycle.map_or(1.0, |x| x.speed) });
+        }
+    }
+}
+
+/// Filter, effects and colours.
+fn look(ui: &mut egui::Ui, l: &mut Look) {
+    section(ui, "Filter", true, |ui| {
+        let mut name = l.filter.as_ref().map(|f| f.name.clone());
+        let now = name.clone().unwrap_or("None".into());
+        row(ui, "Filter", |ui| {
+            egui::ComboBox::from_id_salt("filter").selected_text(now).show_ui(ui, |ui| {
+                ui.selectable_value(&mut name, None, "None");
+                for (n, _) in presets::FILTERS {
+                    ui.selectable_value(&mut name, Some(n.to_string()), n);
+                }
+            });
+        });
+        l.filter = name.map(|name| Filter { name, amount: l.filter.as_ref().map_or(0.8, |f| f.amount) });
+        if let Some(f) = &mut l.filter {
+            slider(ui, "Strength", &mut f.amount, 0.0..=1.0);
+        }
+    });
+    section(ui, "Effects", true, |ui| {
+        if l.effects.is_empty() {
+            ui.weak("Pick some in the Effects tab on the left.");
+        }
+        let mut gone = None;
+        for (i, e) in l.effects.iter_mut().enumerate() {
+            ui.push_id(i, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(e.kind.label());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Remove").clicked() {
+                            gone = Some(i);
+                        }
+                    });
+                });
+                slider(ui, "Strength", &mut e.amount, 0.0..=1.0);
+                slider(ui, "Speed", &mut e.speed, 0.0..=3.0);
+            });
+        }
+        if let Some(i) = gone {
+            l.effects.remove(i);
+        }
+    });
+    section(ui, "Colour", true, |ui| {
+        slider(ui, "Brightness", &mut l.brightness, -1.0..=1.0);
+        slider(ui, "Contrast", &mut l.contrast, -1.0..=1.0);
+        slider(ui, "Saturation", &mut l.saturation, -1.0..=1.0);
+        slider(ui, "Warmth", &mut l.temperature, -1.0..=1.0);
+        slider(ui, "Tint", &mut l.tint, -1.0..=1.0);
+        slider(ui, "Hue", &mut l.hue, -1.0..=1.0);
+        slider(ui, "Highlights", &mut l.highlights, -1.0..=1.0);
+        slider(ui, "Shadows", &mut l.shadows, -1.0..=1.0);
+        slider(ui, "Fade", &mut l.fade, 0.0..=1.0);
+        slider(ui, "Sharpen", &mut l.sharpen, 0.0..=1.0);
+    });
+    section(ui, "Finish", true, |ui| {
+        slider(ui, "Blur", &mut l.blur, 0.0..=1.0);
+        slider(ui, "Vignette", &mut l.vignette, 0.0..=1.0);
+        slider(ui, "Grain", &mut l.grain, 0.0..=1.0);
+        slider(ui, "Colour split", &mut l.rgb_split, 0.0..=1.0);
+    });
+    ui.add_space(4.0);
+    if ui.button("Reset it all").clicked() {
+        // The shape and place of the picture are not part of its look.
+        *l = Look {
+            corner: l.corner,
+            crop: l.crop,
+            flip_h: l.flip_h,
+            flip_v: l.flip_v,
+            mask: l.mask,
+            blend: l.blend,
+            key_on: l.key_on,
+            key_color: l.key_color,
+            key_tolerance: l.key_tolerance,
+            key_softness: l.key_softness,
+            ..Default::default()
+        };
     }
 }
 
@@ -289,16 +497,15 @@ fn diamond(ui: &mut egui::Ui, on: bool, animated: bool) -> egui::Response {
 fn transition(ui: &mut egui::Ui, c: &mut Clip) {
     let max = c.dur;
     let mut kind = c.transition.map(|t| t.kind);
-    let name = |k: Option<TransitionKind>| TransitionKind::ALL.iter().find(|x| Some(x.0) == k).map_or("None", |x| x.1);
     row(ui, "Kind", |ui| {
-        egui::ComboBox::from_id_salt("transition").selected_text(name(kind)).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("transition").selected_text(kind.map_or("None", TransitionKind::label)).show_ui(ui, |ui| {
             ui.selectable_value(&mut kind, None, "None");
-            for (k, n) in TransitionKind::ALL {
-                ui.selectable_value(&mut kind, Some(k), n);
+            for k in TransitionKind::ALL {
+                ui.selectable_value(&mut kind, Some(*k), k.label());
             }
         });
     });
-    c.transition = kind.map(|kind| Transition { kind, dur: c.transition.map_or(0.5, |t| t.dur) });
+    c.transition = kind.map(|kind| Transition { kind, dur: c.transition.map_or(0.6, |t| t.dur) });
     if let Some(t) = &mut c.transition {
         number(ui, "Lasts", &mut t.dur, 0.05..=max.max(0.05), "s");
     }
@@ -342,11 +549,39 @@ fn text(ui: &mut egui::Ui, x: &mut Text, fonts: &[(String, String)]) {
         });
     });
     row(ui, "Size", |ui| ui.add(DragValue::new(&mut x.size).range(8.0..=800.0)));
-    row(ui, "Colour", |ui| ui.color_edit_button_srgba_unmultiplied(&mut x.color));
+    row(ui, "Colour", |ui| {
+        ui.color_edit_button_srgba_unmultiplied(&mut x.color);
+        let mut two = x.color2.is_some();
+        ui.checkbox(&mut two, "Shade");
+        x.color2 = two.then(|| x.color2.unwrap_or([255, 120, 60, 255]));
+        if let Some(c) = &mut x.color2 {
+            ui.color_edit_button_srgba_unmultiplied(c);
+        }
+    });
+    row(ui, "Align", |ui| {
+        for (v, name) in [(-1, "Left"), (0, "Middle"), (1, "Right")] {
+            ui.selectable_value(&mut x.align, v, name);
+        }
+    });
+    row(ui, "Letters", |ui| ui.add(DragValue::new(&mut x.spacing).range(-20.0..=100.0).speed(0.2).suffix(" apart")));
+    row(ui, "Lines", |ui| ui.add(DragValue::new(&mut x.leading).range(-0.5..=2.0).speed(0.01).suffix(" apart")));
     row(ui, "Outline", |ui| {
         ui.add(DragValue::new(&mut x.outline).range(0.0..=40.0).speed(0.2));
         ui.color_edit_button_srgba_unmultiplied(&mut x.outline_color);
     });
     row(ui, "Shadow", |ui| ui.checkbox(&mut x.shadow, ""));
+    row(ui, "Glow", |ui| {
+        ui.add(DragValue::new(&mut x.glow).range(0.0..=1.0).speed(0.01));
+        ui.color_edit_button_srgba_unmultiplied(&mut x.glow_color);
+    });
+    row(ui, "Box", |ui| {
+        let mut on = x.back.is_some();
+        ui.checkbox(&mut on, "");
+        x.back = on.then(|| x.back.unwrap_or([0, 0, 0, 190]));
+        if let Some(c) = &mut x.back {
+            ui.color_edit_button_srgba_unmultiplied(c);
+            ui.add(DragValue::new(&mut x.back_round).range(0.0..=1.0).speed(0.01).suffix(" round"));
+        }
+    });
     ui.add_space(4.0);
 }

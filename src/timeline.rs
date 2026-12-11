@@ -1,6 +1,7 @@
 //! The timeline: drawing it, and dragging things around on it.
 use crate::app::{ACCENT, App, WHOLE, clock};
 use crate::audio::PEAKS;
+use crate::library::Pick;
 use crate::model::*;
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 
@@ -16,12 +17,19 @@ pub struct View {
     pub left: f64,
     /// Where the lanes were drawn last.
     pub lanes: Rect,
+    pub snap: bool,
     scroll_y: f32,
     drag: Option<Drag>,
 }
+impl View {
+    pub fn fit(&mut self, secs: f64) {
+        self.zoom = (self.lanes.width() * 0.96 / secs.max(0.1) as f32).clamp(1.0, 600.0);
+        self.left = 0.0;
+    }
+}
 impl Default for View {
     fn default() -> Self {
-        Self { zoom: 60.0, left: 0.0, lanes: Rect::NOTHING, scroll_y: 0.0, drag: None }
+        Self { zoom: 60.0, left: 0.0, lanes: Rect::NOTHING, snap: true, scroll_y: 0.0, drag: None }
     }
 }
 
@@ -186,7 +194,7 @@ fn interact(app: &mut App, ui: &egui::Ui, r: &egui::Response, lanes: Rect, rows:
                 app.view.left = (app.view.left + (past * 0.1 / app.view.zoom) as f64).max(0.0);
                 ui.ctx().request_repaint();
             }
-            let free = ui.input(|i| i.modifiers.alt); // hold Alt to not snap
+            let free = ui.input(|i| i.modifiers.alt) == app.view.snap; // Alt swaps it for now
             drag(app, &mut d, pos, rows, free);
         }
         if !r.drag_stopped() && ui.input(|i| i.pointer.primary_down()) {
@@ -296,6 +304,17 @@ fn move_clips(app: &mut App, d: &mut Drag, t: f64, pos: Pos2, rows: &[(usize, f3
 }
 
 fn drop_media(app: &mut App, r: &egui::Response, rows: &[(usize, f32, f32)]) {
+    if let Some(pick) = r.dnd_release_payload::<Pick>()
+        && let Some(pos) = r.ctx.input(|i| i.pointer.latest_pos())
+    {
+        // Looks go on the clip they land on; everything else goes where it lands.
+        let look = matches!(*pick, Pick::Effect(_) | Pick::Filter(_) | Pick::Transition(_));
+        let onto = hit(app, rows, pos).map(|h| h.0).filter(|_| look);
+        app.selection = onto.into_iter().collect();
+        let t = to_t(app, pos.x).max(0.0);
+        let t = snap(app, t, &[]).unwrap_or(t);
+        app.apply(&pick, onto, t);
+    }
     if let Some(id) = r.dnd_release_payload::<u64>()
         && let Some(pos) = r.ctx.input(|i| i.pointer.latest_pos())
     {
@@ -355,6 +374,8 @@ fn clip(app: &App, ui: &egui::Ui, lanes: Rect, rect: Rect, tr: &Track, c: &Clip)
     let dim = if tr.hidden || tr.muted && tr.kind == TrackKind::Audio { 0.45 } else { 1.0 };
     let fill = match (&c.source, tr.kind) {
         (Source::Text(_), _) => Color32::from_rgb(0x6B, 0x55, 0x23),
+        (Source::Sticker(_) | Source::Fill(_), _) => Color32::from_rgb(0x66, 0x3A, 0x50),
+        (Source::Adjust, _) => Color32::from_rgb(0x4A, 0x3F, 0x70),
         (_, TrackKind::Video) => Color32::from_rgb(0x2B, 0x4A, 0x55),
         (_, TrackKind::Audio) => Color32::from_rgb(0x2A, 0x50, 0x3A),
     };
@@ -405,6 +426,13 @@ fn clip(app: &App, ui: &egui::Ui, lanes: Rect, rect: Rect, tr: &Track, c: &Clip)
     if c.fade_out > 0.0 {
         p.line_segment([pos2(to_x(app, c.end() - c.fade_out), rect.top()), rect.right_bottom()], fade);
     }
+    let moves = Stroke::new(2.0, ACCENT);
+    if let Some(m) = c.enter {
+        p.hline(rect.left()..=to_x(app, c.start + m.dur.min(c.dur)), rect.bottom() - 1.5, moves);
+    }
+    if let Some(m) = c.leave {
+        p.hline(to_x(app, c.end() - m.dur.min(c.dur))..=rect.right(), rect.bottom() - 1.5, moves);
+    }
     for t in c.beat_times() {
         let x = to_x(app, t);
         if seen.x_range().contains(x) {
@@ -420,6 +448,13 @@ fn clip(app: &App, ui: &egui::Ui, lanes: Rect, rect: Rect, tr: &Track, c: &Clip)
     let name = match &c.source {
         Source::Text(t) => t.content.lines().next().unwrap_or("").to_string(),
         Source::Media(_) => media.map(Media::name).unwrap_or_default(),
+        Source::Sticker(_) => "Sticker".into(),
+        Source::Fill(f) => if f.aspect.is_some() { "Shape" } else { "Background" }.into(),
+        Source::Adjust | Source::Sample(_) => {
+            let filter = c.look.filter.iter().map(|f| f.name.clone());
+            let parts: Vec<String> = filter.chain(c.look.effects.iter().map(|e| e.kind.label().into())).collect();
+            if parts.is_empty() { "Adjustment".into() } else { parts.join(", ") }
+        }
     };
     let name = match c.speed.base {
         _ if !c.speed.keys.is_empty() => format!("{name}  (speed curve)"),

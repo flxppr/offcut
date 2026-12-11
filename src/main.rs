@@ -5,11 +5,15 @@ mod bake;
 mod captions;
 mod export;
 mod ffmpeg;
+mod icons;
 mod inspector;
+mod library;
 mod model;
+mod presets;
 mod render;
 #[cfg(debug_assertions)]
 mod robot;
+mod sounds;
 mod text;
 mod timeline;
 
