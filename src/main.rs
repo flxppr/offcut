@@ -9,6 +9,7 @@ mod ffmpeg;
 mod icons;
 mod inspector;
 mod library;
+mod lut;
 mod model;
 mod presets;
 mod render;

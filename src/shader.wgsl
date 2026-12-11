@@ -16,18 +16,22 @@ struct Layer {
     filt_a: vec4f,    // filter: contrast, saturation, temperature, tint
     filt_b: vec4f,    // filter: shadow colour, fade
     filt_c: vec4f,    // filter: highlight colour, amount
-    list: array<vec4f, 4>, // effects: kind (0 for none), amount, seconds. The first w is 1 when hsl has something in it, the second when the curves do, the fourth is how large the quad is when it smears
+    list: array<vec4f, 4>, // effects: kind (0 for none), amount, seconds. The first w is 1 when hsl has something in it, the second when the curves do, the third is which blend to do here, the fourth is how large the quad is when it smears
     hsl: array<vec4f, 8>,  // hue, saturation, brightness of one range of colours each
     curves: array<vec4f, 4>, // how far the curves for everything, red, green and blue are lifted at 0, 1/4, 1/2, 3/4
     ends: vec4f,           // and at 1
     was: vec4f,            // motion blur: turns a place on the layer into its place there a moment ago
     will: vec4f,           // and in a moment
     off: vec4f,            // and what to add to each
+    wheels: array<vec4f, 3>, // what to add to the dark, middle and bright parts. The first w is how much of the colour table to use, the second how many steps it has
 };
 @group(0) @binding(0) var<uniform> L: Layer;
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
 @group(1) @binding(2) var tex_uv: texture_2d<f32>;
+// What is behind the layer, for blending, and a colour table.
+@group(2) @binding(0) var under: texture_2d<f32>;
+@group(2) @binding(2) var lut: texture_2d<f32>;
 
 struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) screen: vec2f };
 
@@ -121,6 +125,26 @@ fn squares(uv: vec2f, a: f32) -> vec2f {
     return (floor(uv * grid) + 0.5) / grid;
 }
 
+// How far outside a heart that is one high, and a star with points that are one long. Less than zero inside.
+fn heart(at: vec2f) -> f32 {
+    let p = vec2f(abs(at.x), at.y);
+    if p.x + p.y > 1.0 { return length(p - vec2f(0.25, 0.75)) - 0.35355; }
+    let a = p - vec2f(0.0, 1.0);
+    let b = p - 0.5 * max(p.x + p.y, 0.0);
+    return sqrt(min(dot(a, a), dot(b, b))) * sign(p.x - p.y);
+}
+fn star(at: vec2f) -> f32 {
+    let one = vec2f(0.809017, -0.587785);
+    let two = vec2f(-one.x, one.y);
+    var p = vec2f(abs(at.x), at.y);
+    p -= 2.0 * max(dot(one, p), 0.0) * one;
+    p -= 2.0 * max(dot(two, p), 0.0) * two;
+    p = vec2f(abs(p.x), p.y - 1.0);
+    let ba = 0.45 * vec2f(-one.y, one.x) - vec2f(0.0, 1.0);
+    let h = clamp(dot(p, ba) / dot(ba, ba), 0.0, 1.0);
+    return length(p - ba * h) * sign(p.y * ba.x - p.x * ba.y);
+}
+
 // How much of the picture the mask leaves at `uv`.
 fn masked(uv: vec2f) -> f32 {
     let shape = L.mask_how.x;
@@ -134,6 +158,12 @@ fn masked(uv: vec2f) -> f32 {
     } else if shape < 2.5 {
         let e = abs(d) - half;
         dist = max(e.x, e.y);
+    } else if shape > 5.5 {
+        dist = star(vec2f(d.x, -d.y) / half) * min(half.x, half.y);
+    } else if shape > 4.5 {
+        dist = heart(vec2f(d.x * 0.6, -d.y * 0.58) / half + vec2f(0.0, 0.52)) * min(half.x, half.y);
+    } else if shape > 3.5 {
+        dist = abs(d.y) - half.y;
     }
     let edge = L.mask_how.z * 0.5 + 0.001;
     let shown = 1.0 - smoothstep(-edge, edge, dist);
@@ -399,6 +429,33 @@ fn graded(c: vec3f) -> vec3f {
     return mix(c, x, L.filt_c.w);
 }
 
+fn looked_up(c: vec3f) -> vec3f {
+    if L.wheels[0].w <= 0.0 { return c; }
+    let n = L.wheels[1].w;
+    let x = clamp(c, vec3f(0.0), vec3f(1.0)) * (n - 1.0);
+    let low = floor(x.b);
+    let at = (x.rg + 0.5) / vec2f(n * n, n);
+    let a = textureSampleLevel(lut, samp, at + vec2f(low / n, 0.0), 0.0).rgb;
+    let b = textureSampleLevel(lut, samp, at + vec2f(min(low + 1.0, n - 1.0) / n, 0.0), 0.0).rgb;
+    return mix(c, mix(a, b, x.b - low), L.wheels[0].w);
+}
+
+// What `c` does to the colour behind it.
+fn blended(c: vec3f, back: vec3f) -> vec3f {
+    let light = 1.0 - 2.0 * (1.0 - c) * (1.0 - back);
+    let dark = 2.0 * c * back;
+    switch u32(L.list[2].w) {
+        case 7u: { return select(light, dark, back < vec3f(0.5)); }
+        case 8u: { return (1.0 - 2.0 * c) * back * back + 2.0 * c * back; }
+        case 9u: { return select(light, dark, c < vec3f(0.5)); }
+        case 10u: { return min(back / max(1.0 - c, vec3f(0.001)), vec3f(1.0)); }
+        case 11u: { return 1.0 - min((1.0 - back) / max(c, vec3f(0.001)), vec3f(1.0)); }
+        case 12u: { return max(c + back - 1.0, vec3f(0.0)); }
+        case 13u: { return abs(c - back); }
+        default: { return c; }
+    }
+}
+
 // How much of the layer there is at `uv`.
 fn covered(uv: vec2f) -> f32 {
     var alpha = 1.0;
@@ -459,12 +516,14 @@ fn shade(v: V) -> vec4f {
     rgb += 0.35 * (L.tone2.z * l * l + L.tone2.w * (1.0 - l) * (1.0 - l));
     rgb = mix(vec3f(luma(rgb)), rgb, 1.0 + L.tone.z);
     if L.tone2.y != 0.0 { rgb = hue_turned(rgb, L.tone2.y * 0.5 * TAU); }
+    let w = clamp(luma(rgb), 0.0, 1.0);
+    rgb += L.wheels[0].rgb * (1.0 - w) * (1.0 - w) + L.wheels[1].rgb * 2.5 * w * (1.0 - w) + L.wheels[2].rgb * w * w;
     if L.list[0].w > 0.5 { rgb = recoloured(rgb); }
     if L.list[1].w > 0.5 {
         for (var k = 0; k < 3; k++) { rgb[k] = curved(curved(rgb[k], 0), k + 1); }
     }
     rgb = rgb * (1.0 - 0.22 * L.tone3.y) + 0.14 * L.tone3.y;
-    rgb = touched(graded(rgb), v.uv, at);
+    rgb = touched(looked_up(graded(rgb)), v.uv, at);
     let q = v.uv - 0.5;
     rgb *= 1.0 - L.fx.x * smoothstep(0.25, 0.75, length(q));
     if L.fx.w > 0.0 {
@@ -472,6 +531,7 @@ fn shade(v: V) -> vec4f {
         rgb += (n - 0.5) * L.fx.w * 0.4;
     }
     rgb = mix(rgb, vec3f(1.0), L.tone3.z);
+    if L.list[2].w > 0.5 { rgb = blended(clamp(rgb, vec3f(0.0), vec3f(1.0)), textureLoad(under, vec2i(v.pos.xy), 0).rgb); }
     alpha *= L.place.z;
     return vec4f(clamp(rgb, vec3f(0.0), vec3f(1.0)) * alpha, alpha);
 }

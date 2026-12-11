@@ -334,18 +334,17 @@ pub struct Fill {
     pub aspect: Option<f32>,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
-pub enum Blend {
-    Normal,
-    Add,
-    Screen,
-    Multiply,
-    Lighten,
-    Darken,
-    Subtract,
+named! {
+    /// The graphics card does the first few by itself. The shader does the rest, and knows them by their order.
+    Blend {
+        Normal = "Normal", Add = "Add", Screen = "Screen", Multiply = "Multiply", Lighten = "Lighten", Darken = "Darken", Subtract = "Subtract",
+        Overlay = "Overlay", SoftLight = "Soft light", HardLight = "Hard light", ColorDodge = "Color dodge", ColorBurn = "Color burn",
+        LinearBurn = "Linear burn", Difference = "Difference",
+    }
 }
 impl Blend {
-    pub const ALL: [Blend; 7] = [Blend::Normal, Blend::Add, Blend::Screen, Blend::Multiply, Blend::Lighten, Blend::Darken, Blend::Subtract];
+    /// How many of them need no help from the shader.
+    pub const SIMPLE: usize = 7;
 }
 
 named! {
@@ -369,6 +368,13 @@ pub struct Effect {
 /// How many effects one clip can have.
 pub const EFFECTS: usize = 4;
 
+/// A colour table from a file.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Lut {
+    pub path: PathBuf,
+    pub amount: f32,
+}
+
 /// One of the ready-made gradings, by name.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Filter {
@@ -381,6 +387,9 @@ pub enum MaskShape {
     Circle,
     Box,
     Half,
+    Strip,
+    Heart,
+    Star,
 }
 
 /// Shows only part of a picture. Places and sizes are shares of the picture.
@@ -415,6 +424,9 @@ pub struct Look {
     pub hsl: [[f32; 3]; 8],
     /// How far the curves for everything, red, green and blue are lifted, at five brightnesses each.
     pub curves: [[f32; 5]; 4],
+    /// For the dark, middle and bright parts: which way on the colour wheel, across and up, and how much brighter.
+    pub wheels: [[f32; 3]; 3],
+    pub lut: Option<Lut>,
     pub filter: Option<Filter>,
     pub effects: Vec<Effect>,
     pub vignette: f32,
@@ -448,6 +460,8 @@ impl Default for Look {
             fade: 0.0,
             hsl: [[0.0; 3]; 8],
             curves: [[0.0; 5]; 4],
+            wheels: [[0.0; 3]; 3],
+            lut: None,
             filter: None,
             effects: vec![],
             vignette: 0.0,
@@ -496,6 +510,8 @@ impl Look {
         out.extend(&mut self.crop);
         out.extend(self.hsl.iter_mut().flatten());
         out.extend(self.curves.iter_mut().flatten());
+        out.extend(self.wheels.iter_mut().flatten());
+        out.extend(self.lut.as_mut().map(|l| &mut l.amount));
         out.extend(self.filter.as_mut().map(|f| &mut f.amount));
         out.extend(self.effects.iter_mut().map(|e| &mut e.amount));
         if let Some(m) = &mut self.mask {
@@ -520,6 +536,7 @@ impl Look {
     fn remade(&self, new: &Look) -> Look {
         let mut out = new.clone();
         out.filter.iter_mut().for_each(|f| f.amount = self.filter.as_ref().filter(|old| old.name == f.name).map_or(f.amount, |old| old.amount));
+        out.lut.iter_mut().for_each(|l| l.amount = self.lut.as_ref().filter(|old| old.path == l.path).map_or(l.amount, |old| old.amount));
         for e in &mut out.effects {
             e.amount = self.effects.iter().find(|old| old.kind == e.kind).map_or(e.amount, |old| old.amount);
         }
@@ -527,7 +544,7 @@ impl Look {
             *m = Mask { shape: m.shape, invert: m.invert, ..old };
         }
         // The plain numbers come last, over a copy that lines up with them.
-        let mut plain = Look { filter: out.filter.clone(), effects: out.effects.clone(), mask: out.mask, ..self.clone() };
+        let mut plain = Look { lut: out.lut.clone(), filter: out.filter.clone(), effects: out.effects.clone(), mask: out.mask, ..self.clone() };
         for (to, from) in out.numbers().into_iter().zip(plain.numbers()) {
             *to = *from;
         }

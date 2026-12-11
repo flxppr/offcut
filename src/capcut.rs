@@ -431,6 +431,9 @@ impl<'a> Builder<'a> {
             let shape = match text(&m["resource_type"]) {
                 "circle" => MaskShape::Circle,
                 "linear" => MaskShape::Half,
+                "mirror" => MaskShape::Strip,
+                "heart" => MaskShape::Heart,
+                "star" | "pentagram" => MaskShape::Star,
                 _ => MaskShape::Box,
             };
             let f = |v: &Value| num(v) as f32;
@@ -569,8 +572,15 @@ fn blend(name: &str) -> Option<Blend> {
         "multiply" => Blend::Multiply,
         "lighten" => Blend::Lighten,
         "darken" => Blend::Darken,
-        "add" | "linear dodge" | "dodge" | "color dodge" => Blend::Add,
+        "add" | "linear dodge" | "dodge" => Blend::Add,
+        "color dodge" => Blend::ColorDodge,
         "subtract" => Blend::Subtract,
+        "overlay" => Blend::Overlay,
+        "soft light" => Blend::SoftLight,
+        "hard light" => Blend::HardLight,
+        "color burn" => Blend::ColorBurn,
+        "linear burn" => Blend::LinearBurn,
+        "difference" => Blend::Difference,
         _ => return None,
     })
 }

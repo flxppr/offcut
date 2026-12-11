@@ -470,6 +470,60 @@ mod tests {
     }
 
     #[test]
+    fn blends_tables_and_wheels_change_colours() {
+        let dir = scratch("blends");
+        let mut comp = Compositor::headless().unwrap();
+        let fill = |id, v: u8| Clip::new(id, Source::Fill(Fill { top: [v, v, v, 255], bottom: [v, v, v, 255], aspect: None }), 0.0, 1.0);
+        let mut p = Project { width: 192, height: 108, ..Default::default() };
+        p.tracks[0].insert(fill(1, 102)); // 0.4
+        p.tracks[1].insert(fill(2, 179)); // 0.7
+        let mut gray = |p: &Project| {
+            let out = dir.join("x.png");
+            still(p, 0.5, &out, &mut comp).unwrap();
+            pixel(&out, 0.0, 90, 50)
+        };
+        let grey = |v: f64| [(v * 255.0) as u8; 3];
+        let wanted = [(Blend::Overlay, 0.56), (Blend::SoftLight, 0.496), (Blend::HardLight, 0.64), (Blend::ColorDodge, 1.0), (Blend::ColorBurn, 0.143), (Blend::LinearBurn, 0.1), (Blend::Difference, 0.3)];
+        assert_eq!(wanted.len() + Blend::SIMPLE, Blend::ALL.len());
+        for (blend, want) in wanted {
+            p.tracks[1].clips[0].look.blend = blend;
+            close(gray(&p), grey(want));
+        }
+        p.tracks[1].clips.clear();
+        // A table that swaps dark and bright, with the red left out.
+        let mut cube = "LUT_3D_SIZE 2\n".to_string();
+        for i in 0..8 {
+            cube += &format!("0 {} {}\n", 1 - (i >> 1 & 1), 1 - (i >> 2 & 1));
+        }
+        std::fs::write(dir.join("a.cube"), cube).unwrap();
+        p.tracks[0].clips[0].look.lut = Some(Lut { path: dir.join("a.cube"), amount: 1.0 });
+        close(gray(&p), [0, 153, 153]);
+        p.tracks[0].clips[0].look.lut = Some(Lut { path: dir.join("gone.cube"), amount: 1.0 });
+        close(gray(&p), [102; 3]);
+        let look = &mut p.tracks[0].clips[0].look;
+        look.lut = None;
+        look.wheels[1] = [1.0, 0.0, 0.0]; // towards red
+        let [r, g, b] = gray(&p);
+        assert!(r > 130 && g < 100 && b < 100, "{r} {g} {b}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn every_mask_hides_something() {
+        let mut comp = Compositor::headless().unwrap();
+        let mut p = Project { width: 192, height: 108, ..Default::default() };
+        p.tracks[0].insert(Clip::new(1, Source::Fill(Fill { top: [255; 4], bottom: [255; 4], aspect: None }), 0.0, 1.0));
+        let mut seen: Vec<[f64; 9]> = vec![];
+        for shape in [MaskShape::Circle, MaskShape::Box, MaskShape::Half, MaskShape::Strip, MaskShape::Heart, MaskShape::Star] {
+            p.tracks[0].clips[0].look.mask = Some(Mask { shape, x: 0.0, y: 0.0, w: 0.5625, h: 0.9, turn: 0.0, feather: 0.0, invert: false });
+            let n = ninths(&mut comp, &p, 0.5);
+            assert!(n[4] > 100.0 && n.iter().any(|v| *v < 225.0), "{shape:?} {n:?}");
+            assert!(seen.iter().all(|s| differ(*s, n) > 1.0), "{shape:?} looks like another");
+            seen.push(n);
+        }
+    }
+
+    #[test]
     fn animations_end_at_rest() {
         let mut comp = Compositor::headless().unwrap();
         let mut p = still_life();

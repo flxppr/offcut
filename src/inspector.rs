@@ -199,9 +199,9 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
                     section(ui, "Blend", true, |ui| {
                         if !adjust {
                             row(ui, "Mode", |ui| {
-                                egui::ComboBox::from_id_salt("blend").width(150.0).selected_text(format!("{:?}", c.look.blend)).show_ui(ui, |ui| {
+                                egui::ComboBox::from_id_salt("blend").width(150.0).height(400.0).selected_text(c.look.blend.label()).show_ui(ui, |ui| {
                                     for b in Blend::ALL {
-                                        ui.selectable_value(&mut c.look.blend, b, format!("{b:?}"));
+                                        ui.selectable_value(&mut c.look.blend, *b, b.label());
                                     }
                                 });
                             });
@@ -347,11 +347,12 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
             }
         }
         Side::Look => {
-            pills(ui, &mut app.pages[2], &["Basic", "HSL", "Curves"]);
+            pills(ui, &mut app.pages[2], &["Basic", "HSL", "Curves", "Color wheels"]);
             look_key(ui, &mut c, t, frame);
             match app.pages[2] {
                 1 => hues(ui, &mut c.look),
                 2 => curves(ui, &mut c.look.curves),
+                3 => wheels(ui, &mut c.look.wheels),
                 _ => plain = look(ui, &mut c.look),
             }
         }
@@ -530,6 +531,27 @@ fn look(ui: &mut egui::Ui, l: &mut Look) -> bool {
             slider(ui, "Strength", &mut f.amount, 0.0..=1.0);
         }
     });
+    section(ui, "LUT", l.lut.is_some(), |ui| {
+        ui.horizontal(|ui| {
+            if ui.button("Import…").on_hover_text("A color table, in a .cube file").clicked()
+                && let Some(path) = rfd::FileDialog::new().add_filter("Color table", &["cube"]).pick_file()
+            {
+                match crate::lut::load(&path) {
+                    Ok(_) => l.lut = Some(Lut { path, amount: 1.0 }),
+                    Err(e) => _ = rfd::MessageDialog::new().set_title("Offcut").set_description(e).show(),
+                }
+            }
+            if let Some(name) = l.lut.as_ref().and_then(|l| l.path.file_stem()).map(|n| n.to_string_lossy().into_owned()) {
+                ui.label(name);
+                if ui.small_button("Remove").clicked() {
+                    l.lut = None;
+                }
+            }
+        });
+        if let Some(t) = &mut l.lut {
+            slider(ui, "Strength", &mut t.amount, 0.0..=1.0);
+        }
+    });
     section(ui, "Effects", true, |ui| {
         if l.effects.is_empty() {
             ui.weak("Pick some in Effects, top left.");
@@ -620,6 +642,52 @@ fn hues(ui: &mut egui::Ui, l: &mut Look) {
     ui.data_mut(|d| d.insert_temp(id, now));
     for (v, name) in l.hsl[now].iter_mut().zip(["Hue", "Saturation", "Brightness"]) {
         slider(ui, name, v, -1.0..=1.0);
+    }
+}
+
+/// What to add to the dark, middle and bright parts.
+fn wheels(ui: &mut egui::Ui, all: &mut [[f32; 3]; 3]) {
+    ui.add_space(4.0);
+    for (w, name) in all.iter_mut().zip(["Shadows", "Midtones", "Highlights"]) {
+        ui.horizontal(|ui| {
+            let (rect, r) = ui.allocate_exact_size(vec2(108.0, 108.0), egui::Sense::click_and_drag());
+            let (mid, far) = (rect.center(), 48.0);
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(mid, Color32::from_gray(70));
+            const N: u32 = 48;
+            for i in 0..=N {
+                let a = i as f32 / N as f32 * std::f32::consts::TAU;
+                let [cr, cg, cb] = crate::render::wheel_color(a.cos(), a.sin()).map(|v| ((v * 0.6 + 0.45).clamp(0.0, 1.0) * 255.0) as u8);
+                mesh.colored_vertex(mid + vec2(a.cos(), -a.sin()) * far, Color32::from_rgb(cr, cg, cb));
+                if i > 0 {
+                    mesh.add_triangle(0, i, i + 1);
+                }
+            }
+            ui.painter().add(mesh);
+            if r.dragged()
+                && let Some(p) = r.interact_pointer_pos()
+            {
+                let d = (p - mid) / far;
+                let d = if d.length() > 1.0 { d.normalized() } else { d };
+                (w[0], w[1]) = if d.length() < 0.06 { (0.0, 0.0) } else { (d.x, -d.y) };
+            }
+            let dot = mid + vec2(w[0], -w[1]) * far;
+            ui.painter().circle(dot, 5.0, Color32::WHITE, egui::Stroke::new(1.0, Color32::BLACK));
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, name));
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(name);
+                    if ui.small_button("Reset").clicked() || r.double_clicked() {
+                        *w = [0.0; 3];
+                    }
+                });
+                ui.add_space(6.0);
+                ui.spacing_mut().slider_width = (ui.available_width() - 60.0).max(50.0);
+                ui.weak("Brightness");
+                ui.add(Slider::new(&mut w[2], -1.0..=1.0).custom_formatter(|v, _| format!("{:.0}", v * 100.0)).custom_parser(|s| s.parse::<f64>().ok().map(|v| v / 100.0)));
+            });
+        });
+        ui.add_space(6.0);
     }
 }
 
@@ -905,7 +973,14 @@ fn transition(ui: &mut egui::Ui, c: &mut Clip) {
 }
 
 fn mask(ui: &mut egui::Ui, m: &mut Option<Mask>) {
-    const SHAPES: [(MaskShape, &str); 3] = [(MaskShape::Circle, "Oval"), (MaskShape::Box, "Box"), (MaskShape::Half, "Half")];
+    const SHAPES: [(MaskShape, &str); 6] = [
+        (MaskShape::Half, "Split"),
+        (MaskShape::Strip, "Filmstrip"),
+        (MaskShape::Circle, "Circle"),
+        (MaskShape::Box, "Rectangle"),
+        (MaskShape::Star, "Stars"),
+        (MaskShape::Heart, "Heart"),
+    ];
     let mut shape = m.map(|m| m.shape);
     row(ui, "Shape", |ui| {
         let now = SHAPES.iter().find(|s| Some(s.0) == shape).map_or("None", |s| s.1);
@@ -921,13 +996,15 @@ fn mask(ui: &mut egui::Ui, m: &mut Option<Mask>) {
     if let Some(m) = m {
         slider(ui, "X", &mut m.x, -0.5..=0.5);
         slider(ui, "Y", &mut m.y, -0.5..=0.5);
-        if m.shape != MaskShape::Half {
+        if !matches!(m.shape, MaskShape::Half | MaskShape::Strip) {
             slider(ui, "Width", &mut m.w, 0.01..=1.5);
+        }
+        if m.shape != MaskShape::Half {
             slider(ui, "Height", &mut m.h, 0.01..=1.5);
         }
-        row(ui, "Turn", |ui| ui.add(DragValue::new(&mut m.turn).range(-360.0..=360.0).suffix("°")));
-        slider(ui, "Soft edge", &mut m.feather, 0.0..=1.0);
-        row(ui, "Inside out", |ui| ui.checkbox(&mut m.invert, ""));
+        row(ui, "Rotate", |ui| ui.add(DragValue::new(&mut m.turn).range(-360.0..=360.0).suffix("°")));
+        slider(ui, "Feather", &mut m.feather, 0.0..=1.0);
+        row(ui, "Invert", |ui| ui.checkbox(&mut m.invert, ""));
     }
 }
 

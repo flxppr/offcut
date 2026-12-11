@@ -5,12 +5,13 @@ use crate::presets;
 use crate::text::{self, Fonts};
 use eframe::wgpu;
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Not OpenGL: only having its driver loaded made about one exit in thirty crash.
 pub const BACKENDS: wgpu::Backends = wgpu::Backends::PRIMARY;
 /// How many numbers the shader gets for each layer.
-const UNIFORMS: usize = 144;
+const UNIFORMS: usize = 156;
 /// How far apart they are kept for neighbouring layers. Graphics cards want a multiple of 256.
 const STRIDE: u64 = 768;
 /// How long before a cut the next clip starts loading.
@@ -61,6 +62,8 @@ pub struct Compositor {
     /// A tiny copy of the picture, for the blurred background.
     small: Option<Picture>,
     nv12: Option<Nv12>,
+    /// Colour tables by file, with how many steps each has. Nothing for those that cannot be read.
+    luts: HashMap<PathBuf, Option<(wgpu::Texture, usize)>>,
 }
 
 /// Part of the target to draw one moment of one project in, in pixels.
@@ -78,6 +81,13 @@ struct Quad {
     cell: usize,
     blend: Blend,
     of: Of,
+    lut: Option<PathBuf>,
+}
+impl Quad {
+    /// Whether the shader has to know what is behind it.
+    fn needs_behind(&self) -> bool {
+        matches!(self.of, Of::Behind) || self.blend as usize >= Blend::SIMPLE
+    }
 }
 enum Of {
     Clip(u64),
@@ -98,23 +108,23 @@ impl Compositor {
         let numbers = wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: None };
         let numbers = group(&[entry(0, numbers)]);
         let layout = group(&[entry(0, picture), entry(1, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)), entry(2, picture)]);
-        let layouts = [Some(&numbers), Some(&layout)];
+        let layouts = [Some(&numbers), Some(&layout), Some(&layout)];
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &layouts, immediate_size: 0 });
         use wgpu::BlendFactor as F;
         use wgpu::BlendOperation as Op;
         let mixed = |src_factor, dst_factor, operation| wgpu::BlendComponent { src_factor, dst_factor, operation };
         let part = |src_factor, dst_factor| mixed(src_factor, dst_factor, Op::Add);
-        let pipelines = Blend::ALL
+        let pipelines = Blend::ALL[..Blend::SIMPLE]
             .iter()
             .map(|b| {
                 let color = match b {
-                    Blend::Normal => part(F::One, F::OneMinusSrcAlpha),
                     Blend::Add => part(F::One, F::One),
                     Blend::Screen => part(F::One, F::OneMinusSrc),
                     Blend::Multiply => part(F::Dst, F::Zero),
                     Blend::Lighten => mixed(F::One, F::One, Op::Max),
                     Blend::Darken => mixed(F::One, F::One, Op::Min),
                     Blend::Subtract => mixed(F::One, F::One, Op::ReverseSubtract),
+                    _ => part(F::One, F::OneMinusSrcAlpha),
                 };
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: None,
@@ -153,6 +163,7 @@ impl Compositor {
             behind: None,
             small: None,
             nv12: None,
+            luts: HashMap::new(),
         }
     }
 
@@ -198,6 +209,15 @@ impl Compositor {
         }
         self.slots.retain(|_, s| s.used);
 
+        for (_, l) in &layers {
+            if let Some(lut) = &l.look.lut
+                && !self.luts.contains_key(&lut.path)
+            {
+                let made = crate::lut::load(&lut.path).ok().map(|(n, colors)| (table(&self.device, &self.queue, n, &colors), n));
+                self.luts.insert(lut.path.clone(), made);
+            }
+        }
+
         use wgpu::TextureUsages as U;
         if self.target.as_ref().is_none_or(|x| x.width() != w || x.height() != h) {
             self.target = Some(texture(&self.device, w, h, FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC));
@@ -208,6 +228,13 @@ impl Compositor {
             numbers.extend(n.iter().flat_map(|f| f.to_le_bytes()));
             numbers.resize(at + STRIDE as usize, 0);
             at as u32
+        };
+        let luts = &self.luts;
+        let lut = |n: &mut [f32; UNIFORMS], l: &Layer| {
+            let lut = l.look.lut.as_ref()?;
+            let (_, steps) = luts.get(&lut.path)?.as_ref()?;
+            (n[147], n[151]) = (lut.amount, *steps as f32);
+            Some(lut.path.clone())
         };
         // Where things that smear were a moment ago, and will be in a moment.
         let around = |c: &Cell, l: &Layer| {
@@ -233,15 +260,17 @@ impl Compositor {
             let first = Look { blur: 0.3, ..Default::default() };
             tiny = Some((l.clip.id, add(uniforms(&still, &first, (pic.w as f64 * cover, pic.h as f64 * cover), pic.uv.is_some(), cw, ch, c.t))));
             let dim = Look { blur: 1.0, brightness: -0.2, ..Default::default() };
-            quads.push(Quad { at: add(uniforms(&still, &dim, (cw * 1.1, ch * 1.1), false, cw, ch, c.t)), cell: 0, blend: Blend::Normal, of: Of::Small });
+            quads.push(Quad { at: add(uniforms(&still, &dim, (cw * 1.1, ch * 1.1), false, cw, ch, c.t)), cell: 0, blend: Blend::Normal, of: Of::Small, lut: None });
         }
         for (i, l) in &layers {
             let c = &cells[*i];
             let (cw, ch) = (c.w as f64, c.h as f64);
             if l.clip.source == Source::Adjust {
                 let flat = Layer { x: 0.0, y: 0.0, rotation: 0.0, stretch: 1.0, ..l.clone() };
-                let at = add(uniforms(&flat, &l.look, (cw, ch), false, cw, ch, c.t));
-                quads.push(Quad { at, cell: *i, blend: Blend::Normal, of: Of::Behind });
+                let mut n = uniforms(&flat, &l.look, (cw, ch), false, cw, ch, c.t);
+                n[75] = 0.0; // it cannot blend with itself
+                let lut = lut(&mut n, l);
+                quads.push(Quad { at: add(n), cell: *i, blend: Blend::Normal, of: Of::Behind, lut });
             } else if let Some((slot, pic)) = self.slots.get(&l.clip.id).and_then(|s| Some((s, s.pic.as_ref()?))) {
                 let size = layer_size(l, c.p.media_of(l.clip), slot.size().unwrap(), cw, ch);
                 let mut n = uniforms(l, &l.look, size, pic.uv.is_some(), cw, ch, c.t);
@@ -252,10 +281,11 @@ impl Compositor {
                     });
                     smear(&mut n, pose(l, size, cw, ch), poses);
                 }
-                quads.push(Quad { at: add(n), cell: *i, blend: l.look.blend, of: Of::Clip(l.clip.id) });
+                let lut = lut(&mut n, l);
+                quads.push(Quad { at: add(n), cell: *i, blend: l.look.blend, of: Of::Clip(l.clip.id), lut });
             }
         }
-        if quads.iter().any(|q| matches!(q.of, Of::Behind)) && self.behind.as_ref().is_none_or(|b| b.w != w || b.h != h) {
+        if quads.iter().any(Quad::needs_behind) && self.behind.as_ref().is_none_or(|b| b.w != w || b.h != h) {
             let tex = texture(&self.device, w, h, FORMAT, U::COPY_DST | U::TEXTURE_BINDING);
             self.behind = Some(picture(&self.device, &self.layout, &self.sampler, tex, None));
         }
@@ -284,28 +314,34 @@ impl Compositor {
             pass.set_pipeline(&self.pipelines[0]);
             pass.set_bind_group(0, bind, &[at]);
             pass.set_bind_group(1, &self.slots[&id].pic.as_ref().unwrap().bind, &[]);
+            pass.set_bind_group(2, &self.slots[&id].pic.as_ref().unwrap().bind, &[]);
             pass.draw(0..4, 0..1);
         }
         let [r, g, b] = cells.first().map_or([0; 3], |c| c.p.background).map(|v| v as f64 / 255.0);
         let mut pass = Some(begin(&mut enc, &view, wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 })));
         for q in &quads {
+            if q.needs_behind() {
+                // A pass cannot read what it is drawing, so it gets a copy.
+                drop(pass.take());
+                let copy = self.behind.as_ref().unwrap();
+                enc.copy_texture_to_texture(target.as_image_copy(), copy.tex.as_image_copy(), target.size());
+                pass = Some(begin(&mut enc, &view, wgpu::LoadOp::Load));
+            }
             let pic = match q.of {
                 Of::Clip(id) => self.slots[&id].pic.as_ref(),
                 Of::Small => self.small.as_ref(),
-                Of::Behind => {
-                    // A pass cannot read what it is drawing, so it gets a copy.
-                    drop(pass.take());
-                    let copy = self.behind.as_ref().unwrap();
-                    enc.copy_texture_to_texture(target.as_image_copy(), copy.tex.as_image_copy(), target.size());
-                    pass = Some(begin(&mut enc, &view, wgpu::LoadOp::Load));
-                    Some(copy)
-                }
+                Of::Behind => self.behind.as_ref(),
             };
             let (pass, pic, c) = (pass.as_mut().unwrap(), pic.unwrap(), &cells[q.cell]);
             pass.set_viewport(c.x as f32, c.y as f32, c.w as f32, c.h as f32, 0.0, 1.0);
-            pass.set_pipeline(&self.pipelines[q.blend as usize]);
+            pass.set_pipeline(self.pipelines.get(q.blend as usize).unwrap_or(&self.pipelines[0]));
             pass.set_bind_group(0, bind, &[q.at]);
             pass.set_bind_group(1, &pic.bind, &[]);
+            let under = if q.needs_behind() { self.behind.as_ref().unwrap() } else { pic };
+            match q.lut.as_ref().and_then(|l| self.luts[l].as_ref()) {
+                Some((table, _)) => pass.set_bind_group(2, &bound(&self.device, &self.layout, &self.sampler, &under.tex, table), &[]),
+                None => pass.set_bind_group(2, &under.bind, &[]),
+            }
             pass.draw(0..4, 0..1);
         }
         drop(pass);
@@ -477,18 +513,35 @@ fn texture(device: &wgpu::Device, w: u32, h: u32, format: wgpu::TextureFormat, u
     })
 }
 
+/// A colour table as a picture: a row of squares, each with more blue than the one before.
+fn table(device: &wgpu::Device, queue: &wgpu::Queue, n: usize, colors: &[[f32; 3]]) -> wgpu::Texture {
+    let tex = texture(device, (n * n) as u32, n as u32, FORMAT, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+    let mut data = vec![255u8; n * n * n * 4];
+    for (i, c) in colors.iter().enumerate() {
+        let (r, g, b) = (i % n, i / n % n, i / n / n);
+        let to = (g * n * n + b * n + r) * 4;
+        data[to..to + 3].copy_from_slice(&c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+    }
+    let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((n * n * 4) as u32), rows_per_image: None };
+    queue.write_texture(tex.as_image_copy(), &data, layout, tex.size());
+    tex
+}
+
 fn picture(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, tex: wgpu::Texture, uv: Option<wgpu::Texture>) -> Picture {
+    let bind = bound(device, layout, sampler, &tex, uv.as_ref().unwrap_or(&tex));
+    Picture { w: tex.width(), h: tex.height(), tex, uv, bind }
+}
+fn bound(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, one: &wgpu::Texture, two: &wgpu::Texture) -> wgpu::BindGroup {
     let view = |t: &wgpu::Texture| t.create_view(&Default::default());
-    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view(&tex)) },
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view(one)) },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view(uv.as_ref().unwrap_or(&tex))) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view(two)) },
         ],
-    });
-    Picture { w: tex.width(), h: tex.height(), tex, uv, bind }
+    })
 }
 
 /// How high a sticker is, as a share of the canvas.
@@ -585,6 +638,14 @@ fn smear(out: &mut [f32; UNIFORMS], now: Pose, around: [Pose; 2]) {
     out[79] = (most * 2.0).min(4.0) as f32;
 }
 
+/// What a place on the colour wheel adds to red, green and blue, without making anything brighter.
+pub fn wheel_color(x: f32, y: f32) -> [f32; 3] {
+    let (far, turn) = (x.hypot(y).min(1.0), y.atan2(x) / std::f32::consts::TAU);
+    let c = [0.0, 2.0, 1.0].map(|k: f32| (((turn + k / 3.0).rem_euclid(1.0) * 6.0 - 3.0).abs() - 1.0).clamp(0.0, 1.0));
+    let grey = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    c.map(|v| (v - grey) * far)
+}
+
 /// `size` is the layer's size in pixels on a `cw` x `ch` canvas.
 fn uniforms(l: &Layer, k: &Look, size: (f64, f64), nv12: bool, cw: f64, ch: f64, t: f64) -> [f32; UNIFORMS] {
     let (lw, lh) = (size.0 * l.stretch, size.1);
@@ -624,6 +685,10 @@ fn uniforms(l: &Layer, k: &Look, size: (f64, f64), nv12: bool, cw: f64, ch: f64,
     for (i, c) in k.curves.iter().enumerate() {
         out[112 + i * 4..116 + i * 4].copy_from_slice(&c[..4]);
         out[128 + i] = c[4];
+    }
+    out[75] = if k.blend as usize >= Blend::SIMPLE { k.blend as u8 as f32 } else { 0.0 };
+    for (i, [x, y, light]) in k.wheels.into_iter().enumerate() {
+        out[144 + i * 4..147 + i * 4].copy_from_slice(&wheel_color(x, y).map(|v| (v + light) * 0.4));
     }
     out[71] = flag(k.curves.as_flattened().iter().any(|v| *v != 0.0));
     out[67] = flag(k.hsl.as_flattened().iter().any(|v| *v != 0.0));
