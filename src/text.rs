@@ -56,37 +56,46 @@ impl Fonts {
         any
     }
 
-    /// Straight-alpha RGBA. `px` is how many pixels one canvas pixel becomes.
-    pub fn draw(&mut self, t: &Text, px: f32) -> Option<(u32, u32, Vec<u8>)> {
+    /// Straight-alpha RGBA. `px` is how many pixels one canvas pixel becomes, and only the first `letters` show.
+    pub fn draw(&mut self, t: &Text, px: f32, letters: usize) -> Option<(u32, u32, Vec<u8>)> {
         let font = self.get(&t.font)?;
-        let font = font.as_scaled(PxScale::from((t.size * px).clamp(4.0, 800.0)));
+        let size = (t.size * px).clamp(4.0, 800.0);
+        let font = font.as_scaled(PxScale::from(size));
         let outline = t.outline * px;
-        let drop = if t.shadow { (t.size * px * 0.05).max(1.0) } else { 0.0 };
-        let pad = outline.ceil() + drop.ceil() + 2.0;
+        let drop = if t.shadow { (size * 0.05).max(1.0) } else { 0.0 };
+        let glow = t.glow * size * 0.5;
+        let margin = if t.back.is_some() { size * 0.3 } else { 0.0 };
+        let pad = outline.ceil() + drop.ceil() + (glow * 2.0).ceil() + margin.ceil() + 2.0;
+        let spacing = t.spacing * px;
         let advance = |line: &str| {
             let mut w = 0.0;
             let mut prev = None;
             for ch in line.chars() {
                 let id = font.glyph_id(ch);
-                w += prev.map_or(0.0, |p| font.kern(p, id)) + font.h_advance(id);
+                w += prev.map_or(0.0, |p| font.kern(p, id) + spacing) + font.h_advance(id);
                 prev = Some(id);
             }
             w
         };
-        let lines: Vec<&str> = t.content.lines().collect();
+        let lines: Vec<&str> = t.content.split('\n').collect();
         let widths: Vec<f32> = lines.iter().map(|l| advance(l)).collect();
         let widest = widths.iter().copied().fold(1.0, f32::max);
-        let step = font.height() + font.line_gap();
+        let step = (font.height() + font.line_gap()) * (1.0 + t.leading).max(0.2);
         let w = (widest + pad * 2.0).ceil().min(8192.0) as usize;
-        let h = (step * lines.len().max(1) as f32 + pad * 2.0).ceil().min(8192.0) as usize;
+        let h = (font.height() + step * (lines.len() - 1) as f32 + pad * 2.0).ceil().min(8192.0) as usize;
         let mut ink = vec![0f32; w * h];
+        let mut left = letters;
         for (i, line) in lines.iter().enumerate() {
-            let mut x = pad + (widest - widths[i]) / 2.0;
+            let mut x = pad + (widest - widths[i]) * (t.align as f32 + 1.0) / 2.0;
             let y = pad + step * i as f32 + font.ascent();
             let mut prev = None;
             for ch in line.chars() {
+                if left == 0 {
+                    break;
+                }
+                left -= 1;
                 let id = font.glyph_id(ch);
-                x += prev.map_or(0.0, |p| font.kern(p, id));
+                x += prev.map_or(0.0, |p| font.kern(p, id) + spacing);
                 if let Some(o) = font.outline_glyph(id.with_scale_and_position(font.scale(), point(x, y))) {
                     let b = o.px_bounds();
                     o.draw(|gx, gy, c| {
@@ -100,11 +109,25 @@ impl Fonts {
                 x += font.h_advance(id);
                 prev = Some(id);
             }
+            left = left.saturating_sub(1); // the line break
         }
         let fat = if outline >= 0.5 { spread(&ink, w, h, outline) } else { vec![] };
+        let shine = if glow >= 0.5 { softened(if fat.is_empty() { &ink } else { &fat }, w, h, glow) } else { vec![] };
         let d = drop as usize;
+        // The box hugs the text, inside what the outline, shadow and glow need.
+        let inset = pad - margin;
+        let (bw, bh) = (w as f32 - inset * 2.0, h as f32 - inset * 2.0);
+        let round = t.back_round.clamp(0.0, 1.0) * bw.min(bh) / 2.0;
+        let boxed = |x: usize, y: usize| {
+            let dx = (x as f32 + 0.5 - w as f32 / 2.0).abs() - bw / 2.0 + round;
+            let dy = (y as f32 + 0.5 - h as f32 / 2.0).abs() - bh / 2.0 + round;
+            (round + 0.5 - dx.max(0.0).hypot(dy.max(0.0)) - dx.max(dy).min(0.0)).clamp(0.0, 1.0)
+        };
         let mut out = Vec::with_capacity(w * h * 4);
         for y in 0..h {
+            // How far down its own line this row is.
+            let down = (((y as f32 - pad) % step) / font.height()).clamp(0.0, 1.0);
+            let color = t.color2.map_or(t.color, |c2| std::array::from_fn(|k| (t.color[k] as f32 + (c2[k] as f32 - t.color[k] as f32) * down) as u8));
             for x in 0..w {
                 let i = y * w + x;
                 let mut px = [0f32; 4]; // premultiplied
@@ -115,6 +138,12 @@ impl Fonts {
                     }
                     px[3] = a + px[3] * (1.0 - a);
                 };
+                if let Some(c) = t.back.filter(|_| letters > 0) {
+                    over(c, boxed(x, y));
+                }
+                if !shine.is_empty() {
+                    over(t.glow_color, (shine[i] * 1.6).min(1.0));
+                }
                 if d > 0 && x >= d && y >= d {
                     let j = i - d * w - d;
                     over([0, 0, 0, 150], if fat.is_empty() { ink[j] } else { fat[j] });
@@ -122,7 +151,7 @@ impl Fonts {
                 if !fat.is_empty() {
                     over(t.outline_color, fat[i]);
                 }
-                over(t.color, ink[i]);
+                over(color, ink[i]);
                 let a = px[3];
                 out.extend([0, 1, 2].map(|k| if a > 0.0 { (px[k] / a * 255.0).round() as u8 } else { 0 }));
                 out.push((a * 255.0).round() as u8);
@@ -130,6 +159,59 @@ impl Fonts {
         }
         Some((w as u32, h as u32, out))
     }
+}
+
+/// An emoji as straight-alpha RGBA, cut to what is drawn.
+pub fn emoji(s: &str, px: f32) -> Option<(u32, u32, Vec<u8>)> {
+    use vello_cpu::peniko::{Blob, FontData, ImageAlphaType};
+    const FILES: [&str; 4] = [
+        "C:/Windows/Fonts/seguiemj.ttf",
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/google-noto-color-emoji-fonts/NotoColorEmoji.ttf",
+    ];
+    static FONT: std::sync::OnceLock<Option<FontData>> = std::sync::OnceLock::new();
+    let font = FONT.get_or_init(|| FILES.iter().find_map(|f| std::fs::read(f).ok()).map(|d| FontData::new(Blob::from(d), 0)));
+    let font = font.as_ref()?;
+    let id = ttf_parser::Face::parse(font.data.data(), 0).ok()?.glyph_index(s.chars().next()?)?;
+    let px = px.clamp(8.0, 1200.0);
+    let size = (px * 2.0).ceil() as u16;
+    let mut ctx = vello_cpu::RenderContext::new(size, size);
+    let mut res = vello_cpu::Resources::new();
+    ctx.set_paint(vello_cpu::color::palette::css::BLACK);
+    let glyph = vello_cpu::Glyph { id: id.0 as u32, x: px * 0.3, y: px * 1.4 };
+    ctx.glyph_run(&mut res, font).font_size(px).hint(false).fill_glyphs(std::iter::once(glyph)).ok()?;
+    let mut pixmap = vello_cpu::Pixmap::new(size, size);
+    ctx.flush();
+    ctx.render(&mut pixmap, &mut res);
+    let (data, size) = (pixmap.take_rgba8(ImageAlphaType::Alpha), size as usize);
+    let solid: Vec<(usize, usize)> = (0..size * size).filter(|i| data[i * 4 + 3] > 0).map(|i| (i % size, i / size)).collect();
+    let (x0, x1) = (solid.iter().map(|p| p.0).min()?, solid.iter().map(|p| p.0).max()?);
+    let (y0, y1) = (solid.iter().map(|p| p.1).min()?, solid.iter().map(|p| p.1).max()?);
+    let cut = (y0..=y1).flat_map(|y| data[(y * size + x0) * 4..=(y * size + x1) * 4 + 3].iter().copied()).collect();
+    Some(((x1 - x0 + 1) as u32, (y1 - y0 + 1) as u32, cut))
+}
+
+/// Blurs the ink: averaging three times over looks like a real glow.
+fn softened(ink: &[f32], w: usize, h: usize, r: f32) -> Vec<f32> {
+    let r = (r / 1.5).round().max(1.0) as usize;
+    let mut a = ink.to_vec();
+    let mut line = vec![];
+    for _ in 0..3 {
+        for (count, len, step, next) in [(h, w, 1, w), (w, h, w, 1)] {
+            for i in 0..count {
+                line.clear();
+                line.extend((0..len).map(|j| a[i * next + j * step]));
+                let mut sum: f32 = line[..r.min(len)].iter().sum();
+                for j in 0..len {
+                    sum += line.get(j + r).unwrap_or(&0.0);
+                    a[i * next + j * step] = sum / (2 * r + 1) as f32;
+                    sum -= if j >= r { line[j - r] } else { 0.0 };
+                }
+            }
+        }
+    }
+    a
 }
 
 /// Grows the ink outwards by `r` pixels.
