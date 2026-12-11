@@ -4,6 +4,9 @@ use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// The largest letters that get drawn, in pixels.
+pub const LARGEST: f32 = 800.0;
+
 /// Installed fonts as (name, file), sorted by name.
 pub fn installed() -> Vec<(String, String)> {
     let mut dirs = vec![];
@@ -39,7 +42,7 @@ fn full_name(data: &[u8]) -> Option<String> {
 #[derive(Default)]
 pub struct Fonts(HashMap<String, Option<FontArc>>);
 impl Fonts {
-    fn get(&mut self, file: &str) -> Option<FontArc> {
+    pub fn get(&mut self, file: &str) -> Option<FontArc> {
         let load = |f: &str| FontArc::try_from_vec(std::fs::read(f).ok()?).ok();
         if let Some(f) = self.0.entry(file.to_owned()).or_insert_with(|| load(file)) {
             return Some(f.clone());
@@ -59,7 +62,7 @@ impl Fonts {
     /// Straight-alpha RGBA. `px` is how many pixels one canvas pixel becomes, and only the first `letters` show.
     pub fn draw(&mut self, t: &Text, px: f32, letters: usize) -> Option<(u32, u32, Vec<u8>)> {
         let font = self.get(&t.font)?;
-        let size = (t.size * px).clamp(4.0, 800.0);
+        let size = (t.size * px).clamp(4.0, LARGEST);
         let font = font.as_scaled(PxScale::from(size));
         let outline = t.outline * px;
         let drop = if t.shadow { (size * 0.05).max(1.0) } else { 0.0 };

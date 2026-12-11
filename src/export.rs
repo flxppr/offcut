@@ -586,4 +586,23 @@ mod tests {
         assert_eq!(found.iter().map(|m| (m.id, m.path.clone())).collect::<Vec<_>>(), [(5, file)]);
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn huge_text_is_as_big_in_every_export() {
+        let dir = scratch("huge");
+        let words = Text { content: "I".into(), size: 800.0, shadow: false, ..Default::default() };
+        let mut p = Project { width: 320, height: 180, ..Default::default() };
+        p.tracks[0].insert(Clip::new(2, Source::Text(words), 0.0, 1.0));
+        p.clip_mut(2).unwrap().scale.base = 5.0;
+        let shares = [(320, 180), (1920, 1080)].map(|(w, h)| {
+            (p.width, p.height) = (w, h);
+            let out = dir.join("out.mp4");
+            export(&p, &out);
+            // How much of the middle line is white.
+            let white = (0..40).filter(|i| pixel(&out, 0.5, w * i / 40, h / 2)[0] > 128).count();
+            white as i32
+        });
+        assert!(shares[0] > 5 && (shares[0] - shares[1]).abs() <= 2, "{shares:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

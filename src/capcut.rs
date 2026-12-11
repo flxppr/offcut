@@ -5,6 +5,7 @@
 use crate::ffmpeg::probe;
 use crate::model::*;
 use crate::presets;
+use crate::text::Fonts;
 use ab_glyph::{Font, FontArc};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
@@ -159,6 +160,13 @@ impl<'a> Builder<'a> {
         let dur = self.p.snap(secs(&when["start"]) + secs(&when["duration"])) - start;
         let id = self.p.new_id();
         let mut c = Clip::new(id, source, start, dur.max(self.p.frame()));
+        // Letters larger than this editor makes them are blown up instead.
+        let mut blown = 1.0;
+        if let Source::Text(t) = &mut c.source {
+            let size = t.size;
+            t.size = size.clamp(8.0, 800.0);
+            blown = (size / t.size) as f64;
+        }
         c.src_in = secs(&s["source_timerange"]["start"]).max(0.0);
         c.speed.base = or(&s["speed"], 1.0).clamp(*SPEEDS.start(), *SPEEDS.end());
         c.volume.base = or(&s["volume"], 1.0).clamp(0.0, 4.0);
@@ -175,6 +183,13 @@ impl<'a> Builder<'a> {
             place(&mut c, s);
         }
         self.keys(&mut c, s);
+        if let Source::Text(_) = c.source {
+            // CapCut's letters stop growing at this size, however far they are blown up.
+            let size = serde_json::from_str::<Value>(text(&m["content"])).map_or(15.0, |v| or(&v["styles"][0]["size"], 15.0));
+            c.scale.base = c.scale.base.min(300.0 / size.max(1.0));
+        }
+        c.scale.base *= blown;
+        c.scale.keys.iter_mut().for_each(|k| k.v *= blown);
         if track != "audio" {
             self.crop(&mut c, m);
             self.looks(&mut c, s);
@@ -244,7 +259,7 @@ impl<'a> Builder<'a> {
         let content: Value = serde_json::from_str(text(&m["content"])).unwrap_or_default();
         let style = &content["styles"][0];
         let font = font_file(text(&style["font"]["path"])).unwrap_or_default();
-        let face = std::fs::read(&font).ok().and_then(|d| FontArc::try_from_vec(d).ok());
+        let face = Fonts::default().get(&font);
         // This editor's sizes are the height of a line, CapCut's are the size of the letters.
         let tall = face.as_ref().and_then(|f| Some(f.height_unscaled() / f.units_per_em()?)).filter(|t| *t > 0.1).unwrap_or(1.15) as f64;
         let letters = or(&style["size"], or(&m["font_size"], 15.0)) * LETTER * self.p.width as f64;
@@ -254,9 +269,10 @@ impl<'a> Builder<'a> {
         let stroke = &style["strokes"][0];
         let boxed = num(&m["background_style"]) != 0.0;
         Text {
-            content: wrapped(text(&content["text"]), face.as_ref(), room),
+            // Only captions wrap by themselves.
+            content: if m["type"] == "subtitle" { wrapped(text(&content["text"]), face.as_ref(), room) } else { text(&content["text"]).into() },
             font,
-            size: size.clamp(8.0, 800.0),
+            size,
             color: solid(&style["fill"]).or(hex(text(&m["text_color"]), 1.0)).unwrap_or([255; 4]),
             outline: if stroke.is_object() { (num(&stroke["width"]) as f32 * size).min(40.0) } else { 0.0 },
             outline_color: solid(stroke).unwrap_or([0, 0, 0, 255]),

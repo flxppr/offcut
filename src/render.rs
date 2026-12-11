@@ -31,7 +31,17 @@ struct Slot {
     pic: Option<Picture>,
     /// What the picture was drawn from, when that was not a file.
     drawn: Option<(Source, u32, usize)>,
+    /// How many times its normal size it was drawn at.
+    big: f64,
     used: bool,
+}
+
+impl Slot {
+    /// How big the picture is at its normal size.
+    fn size(&self) -> Option<(f64, f64)> {
+        let big = if self.big > 0.0 { self.big } else { 1.0 };
+        self.pic.as_ref().map(|p| (p.w as f64 / big, p.h as f64 / big))
+    }
 }
 
 pub struct Compositor {
@@ -161,9 +171,9 @@ impl Compositor {
 
     /// How big a clip's picture is, on a canvas `h` high.
     pub fn picture_size(&self, id: u64, h: f64) -> (f64, f64) {
-        let pic = self.slots.get(&id).and_then(|s| s.pic.as_ref());
         let k = h / self.target.as_ref().map_or(1080, |t| t.height()) as f64;
-        pic.map_or((1.0, 1.0), |p| (p.w as f64 * k, p.h as f64 * k))
+        let size = self.slots.get(&id).and_then(Slot::size);
+        size.map_or((1.0, 1.0), |s| (s.0 * k, s.1 * k))
     }
 
     /// Draws the project at `t`. `wait` holds out for exact frames instead of showing what is there.
@@ -227,8 +237,8 @@ impl Compositor {
                 let flat = Layer { x: 0.0, y: 0.0, rotation: 0.0, stretch: 1.0, ..l.clone() };
                 let at = add(uniforms(&flat, &l.look, (cw, ch), false, cw, ch, c.t));
                 quads.push(Quad { at, cell: *i, blend: Blend::Normal, of: Of::Behind });
-            } else if let Some(pic) = self.slots.get(&l.clip.id).and_then(|s| s.pic.as_ref()) {
-                let size = layer_size(l, c.p.media_of(l.clip), (pic.w as f64, pic.h as f64), cw, ch);
+            } else if let Some((slot, pic)) = self.slots.get(&l.clip.id).and_then(|s| Some((s, s.pic.as_ref()?))) {
+                let size = layer_size(l, c.p.media_of(l.clip), slot.size().unwrap(), cw, ch);
                 let at = add(uniforms(l, &l.look, size, pic.uv.is_some(), cw, ch, c.t));
                 quads.push(Quad { at, cell: *i, blend: l.look.blend, of: Of::Clip(l.clip.id) });
             }
@@ -297,7 +307,8 @@ impl Compositor {
         let slot = self.slots.entry(clip.id).or_default();
         slot.used = true;
         let Source::Media(id) = &clip.source else {
-            let px = h as f32 / 1080.0 * biggest(clip) as f32;
+            let big = biggest(clip, h as f64);
+            let px = (h as f64 / 1080.0 * big) as f32;
             let letters = match &clip.source {
                 Source::Adjust => return false,
                 Source::Text(t) if typed < 1.0 => (t.content.chars().count() as f64 * typed) as usize,
@@ -314,7 +325,7 @@ impl Compositor {
                 };
                 let old = slot.pic.take();
                 slot.pic = pic.map(|(tw, th, data)| upload(&self.device, &self.queue, &self.layout, &self.sampler, old, tw, th, false, &data));
-                slot.drawn = Some(key);
+                (slot.drawn, slot.big) = (Some(key), big);
             }
             return false;
         };
@@ -473,9 +484,14 @@ const STICKER: f64 = 0.25;
 /// How high a shape is.
 const SHAPE: f64 = 0.4;
 
-/// The largest a drawn clip ever gets, which is the size it is drawn at.
-fn biggest(c: &Clip) -> f64 {
-    c.scale.keys.iter().map(|k| k.v).fold(c.scale.base, f64::max).clamp(0.1, 4.0)
+/// The largest a drawn clip ever gets on a canvas `h` high, which is the size it is drawn at.
+fn biggest(c: &Clip, h: f64) -> f64 {
+    let most = c.scale.keys.iter().map(|k| k.v).fold(c.scale.base, f64::max).clamp(0.1, 4.0);
+    match &c.source {
+        // Huge letters are drawn smaller and blown up.
+        Source::Text(t) => most.min(text::LARGEST as f64 * 1080.0 / (t.size as f64 * h)),
+        _ => most,
+    }
 }
 
 /// A colour patch as a picture, one pixel wide.
@@ -520,8 +536,7 @@ pub fn layer_size(l: &Layer, media: Option<&Media>, pic: (f64, f64), w: f64, h: 
             let tall = h * SHAPE * l.scale / (*a as f64).max(1.0);
             (tall * *a as f64, tall)
         }
-        // Text is drawn at its biggest size, so shrink it to the size it has now.
-        (Source::Text(_), _) => (pic.0 * l.scale / biggest(l.clip), pic.1 * l.scale / biggest(l.clip)),
+        (Source::Text(_), _) => (pic.0 * l.scale, pic.1 * l.scale),
         _ => (w * l.scale, h * l.scale),
     }
 }
