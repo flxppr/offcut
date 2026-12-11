@@ -205,6 +205,13 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        c.beats = self.refs(s, "beats").into_iter().flat_map(|b| list(&b["user_beats"])).map(secs).collect();
+        if num(&m["matting"]["flag"]) != 0.0 {
+            self.lost.insert("A background CapCut cut out".into());
+        }
+        if self.refs(s, "vocal_separations").iter().any(|v| num(&v["choice"]) != 0.0) {
+            self.lost.insert("A voice CapCut split from its music".into());
+        }
         if s["reverse"] == true {
             self.lost.insert("A clip that plays backwards: use Reverse on it again".into());
         }
@@ -577,17 +584,19 @@ mod tests {
         let json = serde_json::json!({
             "canvas_config": {"width": 1080, "height": 1921}, "fps": 30.0,
             "materials": {
-                "videos": [{"id": "v", "type": "video", "path": "Z:/gone.mp4", "width": 1000, "height": 1000, "duration": 10_000_000, "has_audio": true,
+                "videos": [{"id": "v", "type": "video", "path": "Z:/gone.mp4", "width": 1000, "height": 1000, "duration": 10_000_000, "has_audio": true, "matting": {"flag": 1},
                     "crop": {"upper_left_x": 0.5, "upper_left_y": 0.0, "lower_right_x": 1.0, "lower_right_y": 1.0}}],
                 "texts": [{"id": "t", "content": "{\"text\":\"Hi\",\"styles\":[{\"size\":10,\"fill\":{\"content\":{\"solid\":{\"color\":[1,0,0]}}}}]}"}],
                 "transitions": [{"id": "x", "name": "Dissolve", "duration": 500_000}],
                 "effects": [{"id": "e", "type": "saturation", "value": -1.0}],
+                "beats": [{"id": "b", "user_beats": [1_500_000]}],
+                "vocal_separations": [{"id": "s", "choice": 2}],
                 "video_effects": [{"id": "w", "name": "Something odd"}],
             },
             "tracks": [
                 {"type": "video", "attribute": 0, "segments": [
                     {"material_id": "v", "target_timerange": {"start": 0, "duration": 2_000_000}, "source_timerange": {"start": 1_000_000, "duration": 4_000_000}, "speed": 2.0, "volume": 0.5,
-                        "clip": {"alpha": 1.0, "scale": {"x": 1.0, "y": 1.0}, "transform": {"x": 0.0, "y": 0.5}}, "extra_material_refs": ["x", "e"],
+                        "clip": {"alpha": 1.0, "scale": {"x": 1.0, "y": 1.0}, "transform": {"x": 0.0, "y": 0.5}}, "extra_material_refs": ["x", "e", "b", "s"],
                         "common_keyframes": [{"property_type": "KFTypeAlpha", "keyframe_list": [{"time_offset": 0, "values": [0.0], "curveType": "Line"}, {"time_offset": 1_000_000, "values": [1.0], "curveType": "Line"}]}]},
                     {"material_id": "v", "target_timerange": {"start": 2_000_000, "duration": 1_000_000}, "source_timerange": {"start": 5_000_000, "duration": 1_000_000}, "speed": 1.0, "volume": 1.0,
                         "clip": {"scale": {"x": 1.0}}, "extra_material_refs": ["w"]},
@@ -618,6 +627,7 @@ mod tests {
         assert_eq!((words.start, words.x.base, words.scale.base, words.wide.base), (0.5, 0.25, 4.0, 0.5));
         // Grows to twice as high and six times as wide.
         assert_eq!((words.scale.at(0.5), words.wide.at(0.0), words.wide.at(0.5)), (2.0, 1.0, 3.0));
-        assert_eq!(lost, ["Effect: Something odd"]);
+        assert_eq!(a.beats, [1.5]);
+        assert_eq!(lost, ["A background CapCut cut out", "A voice CapCut split from its music", "Effect: Something odd"]);
     }
 }
