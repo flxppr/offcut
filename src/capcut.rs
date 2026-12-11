@@ -43,6 +43,7 @@ pub fn load(file: &Path) -> Result<(Project, Vec<String>), String> {
     let folder = file.parent().unwrap_or(Path::new("")).to_owned();
     let mut b = Builder { materials: HashMap::new(), folder, p: Project::default(), media: HashMap::new(), lost: BTreeSet::new() };
     b.build(&json)?;
+    b.p.magnet = json["config"]["maintrack_adsorb"] != false;
     b.p.validate()?;
     Ok((b.p, b.lost.into_iter().collect()))
 }
@@ -426,7 +427,7 @@ impl<'a> Builder<'a> {
             l.mask = Some(Mask { shape, x: f(&k["centerX"]) / 2.0, y: -f(&k["centerY"]) / 2.0, w: f(&k["width"]), h: f(&k["height"]), turn: f(&k["rotation"]), feather: f(&k["feather"]), invert: k["invert"] == true });
         }
         if !self.refs(s, "chromas").is_empty() {
-            self.lost.insert("Green screen: set it up again in the Picture tab".into());
+            self.lost.insert("Green screen: set it up again under Video, Remove BG".into());
         }
         if s["enable_color_curves"] != false {
             for m in self.refs(s, "color_curves") {

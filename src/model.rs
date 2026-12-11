@@ -328,7 +328,7 @@ named! {
         Glitch = "Glitch", Tape = "VHS", Roll = "Film roll", Split = "RGB split", ZoomBlur = "Zoom blur",
         Glow = "Glow", Neon = "Neon edges", Sketch = "Pencil", Invert = "Negative", Poster = "Poster",
         Comic = "Comic dots", Screen = "Old screen", Film = "Old film", Leak = "Light leak", Flash = "Flash",
-        Rainbow = "Colour cycle", Night = "Night vision", Heat = "Heat camera", Snow = "Snow", Rain = "Rain",
+        Rainbow = "Color cycle", Night = "Night vision", Heat = "Heat camera", Snow = "Snow", Rain = "Rain",
         Sparkle = "Sparkle", Bars = "Cinema bars", Spotlight = "Spotlight",
     }
 }
@@ -898,6 +898,9 @@ pub struct Project {
     pub background: [u8; 3],
     #[serde(default)]
     pub background_blur: bool,
+    /// The clips of the main track, the first one, stay end to end.
+    #[serde(default)]
+    pub magnet: bool,
 }
 impl Default for Project {
     fn default() -> Self {
@@ -910,6 +913,7 @@ impl Default for Project {
             next_id: 1,
             background: [0; 3],
             background_blur: false,
+            magnet: true,
         }
     }
 }
@@ -1088,6 +1092,59 @@ impl Project {
         let n = spans.len();
         self.tracks[ti].clips[ci].volume = v;
         n
+    }
+    /// Lays the clips of the main track end to end. What is over one of them goes along. `before` is how things were.
+    pub fn close_gaps(&mut self, before: &Project) {
+        let Some(old) = before.tracks.first() else { return };
+        let Some(main) = self.tracks.first_mut().filter(|t| t.kind == TrackKind::Video && !t.locked) else { return };
+        // A clip that became the first has nothing to come from.
+        if let Some(c) = main.clips.first_mut().filter(|c| old.clips.first().is_some_and(|o| o.id != c.id)) {
+            c.transition = None;
+        }
+        let mut at = 0.0;
+        let mut moved = vec![];
+        for c in &mut main.clips {
+            c.start = at;
+            at += c.dur;
+            moved.extend(old.clips.iter().find(|o| o.id == c.id).map(|o| (o.start, o.end(), c.start - o.start)));
+        }
+        for tr in self.tracks.iter_mut().skip(1).filter(|t| t.kind == TrackKind::Video && !t.locked) {
+            let mut clips = tr.clips.clone();
+            for c in &mut clips {
+                let still = before.clip(c.id).is_some_and(|o| o.start == c.start);
+                if let Some(m) = moved.iter().find(|m| still && c.start >= m.0 - 1e-6 && c.start < m.1 - 1e-6) {
+                    c.start = (c.start + m.2).max(0.0);
+                }
+            }
+            clips.sort_by(|a, b| a.start.total_cmp(&b.start));
+            if clips.windows(2).all(|w| w[0].end() <= w[1].start + 1e-6) {
+                tr.clips = clips;
+            }
+        }
+    }
+    /// Puts a clip on the main track, at the cut closest to `t`.
+    pub fn slip_in(&mut self, mut clip: Clip, t: f64) {
+        let before = self.clone();
+        let main = &mut self.tracks[0].clips;
+        let i = main.iter().filter(|c| (c.start + c.end()) / 2.0 < t).count();
+        clip.start = t;
+        main.insert(i, clip);
+        self.close_gaps(&before);
+    }
+    /// Whether a track is the one that keeps its clips together.
+    pub fn is_magnetic(&self, track: usize) -> bool {
+        self.magnet && track == 0 && self.tracks.first().is_some_and(|t| t.kind == TrackKind::Video && !t.locked)
+    }
+    /// Takes empty tracks away, but leaves one of each kind.
+    pub fn tidy(&mut self) {
+        for kind in [TrackKind::Video, TrackKind::Audio] {
+            let first = self.tracks.iter().position(|t| t.kind == kind);
+            let mut i = 0;
+            self.tracks.retain(|t| {
+                i += 1;
+                t.kind != kind || !t.clips.is_empty() || Some(i - 1) == first
+            });
+        }
     }
     /// Cuts a clip on every beat that is marked anywhere. Says into how many pieces.
     pub fn cut_on_beats(&mut self, id: u64) -> usize {
@@ -1758,7 +1815,7 @@ mod tests {
                 let c = p.clip(id).unwrap();
                 let (start, dur) = (c.start, c.dur);
                 let at = p.snap(start + dur * dice(100) as f64 / 100.0);
-                let what = dice(14);
+                let (what, was) = (dice(16), p.clone());
                 done.push((what, id, at));
                 match what {
                     0 | 1 => _ = p.split(id, at),
@@ -1772,6 +1829,12 @@ mod tests {
                     11 => _ = p.quieten(id),
                     12 => _ = p.cut_on_beats(id),
                     13 => p.replace(id, [1, 9][dice(2) as usize]),
+                    14 => p.close_gaps(&was),
+                    15 => {
+                        let new = p.new_id();
+                        p.slip_in(Clip::new(new, Source::Media(1), 0.0, 1.0), at);
+                        p.tidy();
+                    }
                     _ => {}
                 }
                 if let Err(e) = sound(&p) {
@@ -1782,6 +1845,27 @@ mod tests {
             let again: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
             assert!(again.tracks.len() == p.tracks.len() && sound(&again).is_ok());
         }
+    }
+
+    #[test]
+    fn the_main_track_stays_together() {
+        let mut p = project(); // a clip from 1 to 5
+        p.slip_in(Clip::new(3, Source::Media(1), 0.0, 2.0), 9.0);
+        p.slip_in(Clip::new(4, Source::Media(1), 0.0, 1.0), 4.1);
+        let at = |p: &Project| p.tracks[0].clips.iter().map(|c| (c.id, c.start)).collect::<Vec<_>>();
+        assert_eq!(at(&p), [(2, 0.0), (4, 4.0), (3, 5.0)]);
+        p.clip_mut(4).unwrap().transition = Some(Transition::new(TransitionKind::Wipe, 0.5));
+        // Words over the last clip stay over it when the first one goes.
+        p.tracks[1].insert(Clip::new(5, Source::Adjust, 5.5, 1.0));
+        let before = p.clone();
+        p.delete(2, false);
+        p.close_gaps(&before);
+        assert_eq!((at(&p), p.clip(5).unwrap().start), (vec![(4, 0.0), (3, 1.0)], 1.5));
+        assert_eq!(p.clip(4).unwrap().transition, None);
+        // Empty tracks go, except for the first of each kind.
+        p.delete(5, false);
+        p.tidy();
+        assert_eq!(p.tracks.len(), 2);
     }
 
     #[test]
