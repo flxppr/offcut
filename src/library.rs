@@ -289,6 +289,7 @@ pub fn motion_tiles(out: bool, words: bool) -> Vec<Tile> {
         let mut c = actor(words);
         let m = kind.map(|kind| Motion { kind, dur: 1.0 });
         if out { c.leave = m } else { c.enter = m }
+        lengthen(&mut c, kind == Some(MotionKind::Words));
         tile(i, kind.map_or("None", |k| k.label()), if out { 1.65 } else { 0.35 }, false, vec![c])
     };
     let kinds = motion_kinds(words);
@@ -296,18 +297,27 @@ pub fn motion_tiles(out: bool, words: bool) -> Vec<Tile> {
 }
 /// Typing only means something for words.
 pub fn motion_kinds(words: bool) -> Vec<Option<MotionKind>> {
-    std::iter::once(None).chain(MotionKind::ALL.iter().filter(|k| words || **k != MotionKind::Type).map(|k| Some(*k))).collect()
+    std::iter::once(None).chain(MotionKind::ALL.iter().filter(|k| words || !k.wordy()).map(|k| Some(*k))).collect()
 }
-pub fn cycle_kinds() -> Vec<Option<CycleKind>> {
-    std::iter::once(None).chain(CycleKind::ALL.iter().map(|k| Some(*k))).collect()
+pub fn cycle_kinds(words: bool) -> Vec<Option<CycleKind>> {
+    std::iter::once(None).chain(CycleKind::ALL.iter().filter(|k| words || !k.wordy()).map(|k| Some(*k))).collect()
 }
 pub fn cycle_tiles(words: bool) -> Vec<Tile> {
     let one = |(i, kind): (usize, Option<CycleKind>)| {
         let mut c = actor(words);
         c.cycle = kind.map(|kind| Cycle { kind, speed: 1.0 });
+        lengthen(&mut c, kind.is_some_and(CycleKind::wordy));
         tile(i, kind.map_or("None", |k| k.label()), 0.3, false, vec![c])
     };
-    cycle_kinds().into_iter().enumerate().map(one).collect()
+    cycle_kinds(words).into_iter().enumerate().map(one).collect()
+}
+/// Takes more than one word to show what it does.
+fn lengthen(c: &mut Clip, yes: bool) {
+    if let Source::Text(t) = &mut c.source
+        && yes
+    {
+        (t.content, t.size) = ("One two three".into(), 220.0);
+    }
 }
 fn actor(words: bool) -> Clip {
     let what = if words { Source::Text(Text { content: "Text".into(), size: 360.0, ..Default::default() }) } else { Source::Sample(1) };

@@ -479,12 +479,37 @@ mod tests {
             let m = Some(Motion { kind: *kind, dur: 1.0 });
             (p.clip_mut(1).unwrap().enter, p.clip_mut(1).unwrap().leave) = (m, m);
             assert!(differ(plain, ninths(&mut comp, &p, 2.0)) < 0.5, "{kind:?} does not come to rest");
-            // Typing only means something for text.
-            if *kind != MotionKind::Type {
+            // Some only mean something for text.
+            if !kind.wordy() {
                 assert!(differ(plain, ninths(&mut comp, &p, 0.1)) > 1.0, "{kind:?} does nothing going in");
                 assert!(differ(plain, ninths(&mut comp, &p, 3.9)) > 1.0, "{kind:?} does nothing going out");
             }
         }
+    }
+
+    #[test]
+    fn words_come_and_light_up_one_at_a_time() {
+        let mut comp = Compositor::headless().unwrap();
+        let mut p = Project { width: 192, height: 108, ..Default::default() };
+        let t = Text { content: "MMMM MMMM".into(), size: 260.0, shadow: false, ..Default::default() };
+        let mut c = Clip::new(1, Source::Text(t), 0.0, 4.0);
+        c.enter = Some(Motion { kind: MotionKind::Words, dur: 2.0 });
+        p.tracks[0].insert(c);
+        // The middle row, to the left and the right.
+        let mut sides = |p: &Project, t| {
+            let n = ninths(&mut comp, p, t);
+            (n[3], n[5])
+        };
+        let (half, all) = (sides(&p, 0.5), sides(&p, 1.5));
+        assert!(half.0 > 30.0 && half.1 < 17.0, "the second word comes later: {half:?}");
+        assert!(all.1 > 30.0);
+        let c = p.clip_mut(1).unwrap();
+        (c.enter, c.cycle) = (None, Some(Cycle { kind: CycleKind::Spoken, speed: 1.0 }));
+        if let Source::Text(t) = &mut c.source {
+            t.lit_color = [0, 0, 0, 255];
+        }
+        let (early, late) = (sides(&p, 0.5), sides(&p, 3.5));
+        assert!(early.0 < 17.0 && early.1 > 30.0 && late.0 > 30.0 && late.1 < 17.0, "{early:?} {late:?}");
     }
 
     #[test]

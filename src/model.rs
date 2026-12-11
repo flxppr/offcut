@@ -260,6 +260,29 @@ pub struct Text {
     pub back_round: f32,
     pub glow: f32,
     pub glow_color: [u8; 4],
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    /// How far around a circle it goes: 1 for nearly all the way, less than 0 for upside down.
+    pub bend: f32,
+    /// What words turn into as they are sung.
+    pub lit_color: [u8; 4],
+}
+/// Where the words of a text start and end, counted in letters.
+pub fn words(s: &str) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = vec![];
+    let mut inside = false;
+    for (i, ch) in s.chars().enumerate() {
+        match (ch.is_whitespace(), inside) {
+            (true, _) => inside = false,
+            (false, true) => out.last_mut().unwrap().1 = i + 1,
+            (false, false) => {
+                out.push((i, i + 1));
+                inside = true;
+            }
+        }
+    }
+    out
 }
 impl Default for Text {
     fn default() -> Self {
@@ -279,6 +302,11 @@ impl Default for Text {
             back_round: 0.2,
             glow: 0.0,
             glow_color: [255, 80, 200, 255],
+            bold: false,
+            italic: false,
+            underline: false,
+            bend: 0.0,
+            lit_color: [255, 222, 40, 255],
         }
     }
 }
@@ -540,6 +568,13 @@ named! {
         Fade = "Fade", Up = "Slide up", Down = "Slide down", Left = "Slide left", Right = "Slide right",
         Zoom = "Zoom in", Shrink = "Zoom out", Pop = "Pop", Drop = "Drop", Spin = "Spin", Flip = "Flip", Blur = "Blur",
         Swing = "Swing", Glitch = "Glitch", Wipe = "Wipe", Circle = "Circle", Mosaic = "Mosaic", Type = "Typewriter",
+        Words = "Word by word",
+    }
+}
+impl MotionKind {
+    /// Only means something for words.
+    pub fn wordy(self) -> bool {
+        matches!(self, MotionKind::Type | MotionKind::Words)
     }
 }
 named! {
@@ -547,6 +582,13 @@ named! {
     CycleKind {
         Pulse = "Pulse", Shake = "Shake", Float = "Float", Swing = "Swing", Spin = "Spin", Flicker = "Flicker",
         Bounce = "Bounce", Wobble = "Wobble", DriftIn = "Slow zoom in", DriftOut = "Slow zoom out", Pan = "Slow pan",
+        Karaoke = "Karaoke", Spoken = "Word highlight",
+    }
+}
+impl CycleKind {
+    /// Only means something for words.
+    pub fn wordy(self) -> bool {
+        matches!(self, CycleKind::Karaoke | CycleKind::Spoken)
     }
 }
 named! {
@@ -978,6 +1020,8 @@ pub struct Layer<'a> {
     pub flash: f64,
     /// How much of a text has been typed.
     pub typed: f64,
+    /// Which of its letters are lit up.
+    pub lit: (usize, usize),
 }
 
 impl Project {
@@ -1297,6 +1341,7 @@ fn layer(clip: &Clip, t: f64, held: bool) -> Layer<'_> {
         glitch: 0.0,
         flash: 0.0,
         typed: 1.0,
+        lit: (0, 0),
     };
     if let Some(c) = clip.cycle {
         cycle(c, clip.dur, &mut l);
@@ -1327,7 +1372,7 @@ fn motion(kind: MotionKind, k: f64, l: &mut Layer) {
     let e = Ease::Out.apply(k);
     let left = 1.0 - e;
     // Everything that moves also fades, or it would pop into view.
-    if !matches!(kind, M::Wipe | M::Circle | M::Type | M::Drop) {
+    if !matches!(kind, M::Wipe | M::Circle | M::Type | M::Words | M::Drop) {
         l.opacity *= (k * 2.5).min(1.0);
     }
     match kind {
@@ -1353,6 +1398,14 @@ fn motion(kind: MotionKind, k: f64, l: &mut Layer) {
         M::Circle => l.reveal = (e, Reveal::Circle),
         M::Mosaic => l.mosaic += 1.0 - k,
         M::Type => l.typed = k,
+        M::Words => {
+            if let Source::Text(t) = &l.clip.source {
+                let all = words(&t.content);
+                let shown = (all.len() as f64 * k).ceil().max(1.0) as usize;
+                // A hair more, so that rounding down does not lose a letter.
+                l.typed = all.get(shown - 1).map_or(1.0, |w| ((w.1 as f64 + 0.01) / t.content.chars().count() as f64).min(1.0));
+            }
+        }
     }
 }
 
@@ -1381,6 +1434,21 @@ fn cycle(c: Cycle, dur: f64, l: &mut Layer) {
         C::Pan => {
             l.scale *= 1.2;
             l.x += 0.1 * (1.0 - 2.0 * way);
+        }
+        C::Karaoke | C::Spoken => {
+            if let Source::Text(x) = &l.clip.source {
+                let all = words(&x.content);
+                let length = |w: &(usize, usize)| (w.1 - w.0) as f64 + 1.0;
+                // Long words take longer.
+                let mut left = (way * c.speed).min(0.9999) * all.iter().map(length).sum::<f64>();
+                let now = all.iter().find(|w| {
+                    left -= length(w);
+                    left < 0.0
+                });
+                if let Some(w) = now {
+                    l.lit = if c.kind == C::Karaoke { (0, w.1) } else { *w };
+                }
+            }
         }
     }
 }

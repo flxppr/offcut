@@ -296,6 +296,10 @@ impl<'a> Builder<'a> {
             leading: num(&m["line_spacing"]) as f32,
             back: if boxed { hex(text(&m["background_color"]), or(&m["background_alpha"], 1.0)) } else { None },
             back_round: num(&m["background_round_radius"]) as f32,
+            bold: style["bold"] == true,
+            italic: style["italic"] == true,
+            underline: style["underline"] == true,
+            bend: if m["text_curve"]["enable"] == true { (num(&m["text_curve"]["angle"]) / 330.0).clamp(-1.0, 1.0) as f32 } else { 0.0 },
             ..Text::default()
         }
     }

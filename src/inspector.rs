@@ -148,7 +148,8 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
                 }
                 _ => {
                     if let Source::Text(x) = &mut c.source {
-                        text(ui, x, app.fonts.get().map_or(&[], |f| f.as_slice()));
+                        let sung = c.cycle.is_some_and(|x| x.kind.wordy());
+                        text(ui, x, sung, app.fonts.get().map_or(&[], |f| f.as_slice()));
                     }
                     if let Source::Fill(f) = &mut c.source {
                         row(ui, "Color", |ui| {
@@ -503,7 +504,7 @@ fn motions(ui: &mut egui::Ui, g: &mut Gallery, c: &mut Clip, shown: &mut u8, wor
         if let Some(x) = &mut c.cycle {
             number(ui, "Speed", &mut x.speed, 0.1..=5.0, "×");
         }
-        let kinds = library::cycle_kinds();
+        let kinds = library::cycle_kinds(words);
         let now = c.cycle.map(|x| x.kind);
         if let Some(i) = g.grid(ui, &format!("cycle {words}"), false, || library::cycle_tiles(words), |i| kinds[i] == now, |_| None) {
             c.cycle = kinds[i].map(|kind| Cycle { kind, speed: c.cycle.map_or(1.0, |x| x.speed) });
@@ -930,7 +931,7 @@ fn mask(ui: &mut egui::Ui, m: &mut Option<Mask>) {
     }
 }
 
-fn text(ui: &mut egui::Ui, x: &mut Text, fonts: &[(String, String)]) {
+fn text(ui: &mut egui::Ui, x: &mut Text, sung: bool, fonts: &[(String, String)]) {
     ui.add(egui::TextEdit::multiline(&mut x.content).desired_rows(2).desired_width(f32::INFINITY));
     row(ui, "Font", |ui| {
         let now = fonts.iter().find(|f| f.1 == x.font).map_or("Default", |f| f.0.as_str());
@@ -941,6 +942,30 @@ fn text(ui: &mut egui::Ui, x: &mut Text, fonts: &[(String, String)]) {
         });
     });
     row(ui, "Size", |ui| ui.add(DragValue::new(&mut x.size).range(8.0..=800.0)));
+    row(ui, "Style", |ui| {
+        use egui::RichText;
+        ui.toggle_value(&mut x.bold, RichText::new("B").strong()).on_hover_text("Bold");
+        ui.toggle_value(&mut x.italic, RichText::new("I").italics()).on_hover_text("Italic");
+        ui.toggle_value(&mut x.underline, RichText::new("U").underline()).on_hover_text("Underline");
+        ui.separator();
+        // Every first letter, or all or none of them.
+        if ui.button("TT").on_hover_text("Uppercase").clicked() {
+            x.content = x.content.to_uppercase();
+        }
+        if ui.button("Tt").on_hover_text("Title case").clicked() {
+            let mut first = true;
+            x.content = x.content.chars().flat_map(|c| {
+                let up = std::mem::replace(&mut first, c.is_whitespace()) && !c.is_whitespace();
+                if up { c.to_uppercase().collect::<Vec<_>>() } else { c.to_lowercase().collect() }
+            }).collect();
+        }
+        if ui.button("tt").on_hover_text("Lowercase").clicked() {
+            x.content = x.content.to_lowercase();
+        }
+    });
+    if sung {
+        row(ui, "Highlight", |ui| ui.color_edit_button_srgba_unmultiplied(&mut x.lit_color));
+    }
     row(ui, "Color", |ui| {
         ui.color_edit_button_srgba_unmultiplied(&mut x.color);
         let mut two = x.color2.is_some();
@@ -957,6 +982,7 @@ fn text(ui: &mut egui::Ui, x: &mut Text, fonts: &[(String, String)]) {
     });
     row(ui, "Letters", |ui| ui.add(DragValue::new(&mut x.spacing).range(-20.0..=100.0).speed(0.2).suffix(" apart")));
     row(ui, "Lines", |ui| ui.add(DragValue::new(&mut x.leading).range(-0.5..=2.0).speed(0.01).suffix(" apart")));
+    slider(ui, "Curve", &mut x.bend, -1.0..=1.0);
     row(ui, "Outline", |ui| {
         ui.add(DragValue::new(&mut x.outline).range(0.0..=40.0).speed(0.2));
         ui.color_edit_button_srgba_unmultiplied(&mut x.outline_color);

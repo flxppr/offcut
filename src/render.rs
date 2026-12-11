@@ -30,7 +30,7 @@ struct Slot {
     dec: Option<Decoder>,
     pic: Option<Picture>,
     /// What the picture was drawn from, when that was not a file.
-    drawn: Option<(Source, u32, usize)>,
+    drawn: Option<(Source, u32, usize, (usize, usize))>,
     /// How many times its normal size it was drawn at.
     big: f64,
     used: bool,
@@ -188,12 +188,12 @@ impl Compositor {
         // A little slack, so rounding never lands on the frame before.
         let layers: Vec<(usize, Layer)> = cells.iter().enumerate().flat_map(|(i, c)| c.p.layers(c.t + 1e-6).into_iter().map(move |l| (i, l))).collect();
         for (i, l) in &layers {
-            loading |= self.load(cells[*i].p, l.clip, l.local, l.typed, cells[*i].w, cells[*i].h, wait);
+            loading |= self.load(cells[*i].p, l.clip, l.local, (l.typed, l.lit), cells[*i].w, cells[*i].h, wait);
         }
         if let ([c], false) = (cells, wait) {
             let soon = c.p.tracks.iter().filter(|tr| tr.kind == TrackKind::Video && !tr.hidden).flat_map(|tr| &tr.clips);
             for next in soon.filter(|n| n.start > c.t && n.start < c.t + PREROLL) {
-                self.load(c.p, next, 0.0, 1.0, w, h, false);
+                self.load(c.p, next, 0.0, (1.0, (0, 0)), w, h, false);
             }
         }
         self.slots.retain(|_, s| s.used);
@@ -315,7 +315,7 @@ impl Compositor {
 
     /// Gets a clip's picture for `local` seconds in onto the GPU. True while it is not there yet.
     #[allow(clippy::too_many_arguments)]
-    fn load(&mut self, p: &Project, clip: &Clip, local: f64, typed: f64, w: u32, h: u32, wait: bool) -> bool {
+    fn load(&mut self, p: &Project, clip: &Clip, local: f64, (typed, lit): (f64, (usize, usize)), w: u32, h: u32, wait: bool) -> bool {
         let slot = self.slots.entry(clip.id).or_default();
         slot.used = true;
         let Source::Media(id) = &clip.source else {
@@ -326,10 +326,10 @@ impl Compositor {
                 Source::Text(t) if typed < 1.0 => (t.content.chars().count() as f64 * typed) as usize,
                 _ => usize::MAX,
             };
-            let key = (clip.source.clone(), (px * 1000.0) as u32, letters);
+            let key = (clip.source.clone(), (px * 1000.0) as u32, letters, lit);
             if slot.drawn.as_ref() != Some(&key) {
                 let pic = match &clip.source {
-                    Source::Text(t) => self.fonts.draw(t, px, letters),
+                    Source::Text(t) => self.fonts.draw(t, px, letters, lit),
                     Source::Sticker(s) => text::emoji(s, px * 1080.0 * STICKER as f32),
                     Source::Fill(f) => Some(shaded(f)),
                     Source::Sample(n) => Some(presets::sample(*n)),
