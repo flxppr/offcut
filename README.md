@@ -6,19 +6,19 @@ A small, fast video editor in Rust. One 11 MB program, no account, no cloud, no 
 
 ## What it does
 
-- As many video and audio tracks as you like, with split, trim, ripple delete, snapping, copy and paste, and undo
-- Keyframes for position, size, rotation, opacity and volume
-- Text with any installed font, outline and shadow
-- Transitions: crossfade, dip to black, wipe, slide, zoom
-- Colour, blur, vignette, grain, colour split, crop, round corners, masks, blend modes and green screen
-- Speed from 0.05× to 100×, or a curve that changes along the clip
-- Reverse and stabilize
-- Captions from an SRT file: drop it on the window
-- Fades and mixed sound
-- Beat marks: finds a song's beats so cuts snap to them
-- Landscape, portrait and square, up to 4K and 60 fps
-- H.264 and H.265 export, on the graphics card where there is one
-- Autosave
+- **Cutting:** as many tracks as you like, split, trim, ripple delete, snapping, freeze frame, reverse, undo
+- **Effects:** 33 of them, from glitch and VHS to light leaks and kaleidoscope, up to four on a clip
+- **Filters:** 24 looks, and sliders for everything from exposure to hue
+- **Transitions:** 24, on one cut or on all of them
+- **Animation:** ways in, ways out and loops for anything on screen, and keyframes
+- **Text:** 18 styles with glow, outline, shading and boxes, any installed font, typewriter, SRT captions
+- **Stickers:** emoji in colour, shapes and backgrounds
+- **Sound:** 20 sound effects, 11 voice changers, noise removal, recording, beat marks to cut to
+- **Speed:** from 0.05× to 100×, with ready-made curves
+- **Picture:** green screen, masks, crop, blend modes, stabilizing, adjustment layers, blurred backgrounds
+- **Export:** MP4 up to 4K and 60 fps, on the graphics card where there is one, GIF, MP3 or a single frame
+
+Every tile in the library is drawn by the code that draws your video. Point at one to see it move.
 
 ## Run it
 
