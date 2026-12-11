@@ -411,12 +411,14 @@ impl App {
             Pick::Effect(kind) => {
                 let adding = on.is_empty();
                 for id in self.or_layer(on, t) {
-                    let list = &mut self.project.clip_mut(id).unwrap().look.effects;
+                    let (mut look, at) = self.look_now(id);
+                    let list = &mut look.effects;
                     match list.iter().position(|e| e.kind == *kind) {
                         Some(i) if !adding => _ = list.remove(i),
                         _ if list.len() < EFFECTS => list.push(Effect { kind: *kind, amount: 0.6, speed: 1.0 }),
                         _ => self.say(format!("A clip can have {EFFECTS} effects. Take one off first, in the Look tab.")),
                     }
+                    self.set_look(id, at, look);
                 }
                 self.side = inspector::Side::Look;
             }
@@ -425,7 +427,8 @@ impl App {
                     return;
                 }
                 for id in self.or_layer(on, t) {
-                    self.project.clip_mut(id).unwrap().look.filter = name.map(|n| Filter { name: n.into(), amount: 0.8 });
+                    let (look, at) = self.look_now(id);
+                    self.set_look(id, at, Look { filter: name.map(|n| Filter { name: n.into(), amount: 0.8 }), ..look });
                 }
                 self.side = inspector::Side::Look;
             }
@@ -452,6 +455,16 @@ impl App {
                 Err(e) => self.say(e),
             },
         }
+    }
+    /// What a clip looks like at the playhead, and how far into the clip that is.
+    fn look_now(&self, id: u64) -> (Look, f64) {
+        let c = self.project.clip(id).unwrap();
+        let t = (self.playhead - c.start).clamp(0.0, c.dur);
+        (c.look_at(t), t)
+    }
+    fn set_look(&mut self, id: u64, t: f64, look: Look) {
+        let tol = self.project.frame() / 2.0;
+        self.project.clip_mut(id).unwrap().set_look(t, look, tol);
     }
     /// These clips, or a new layer over everything when there are none.
     fn or_layer(&mut self, on: Vec<u64>, t: f64) -> Vec<u64> {
@@ -534,7 +547,7 @@ impl App {
         held.id = self.project.new_id();
         held.source = Source::Media(m.id);
         (held.start, held.dur, held.src_in) = (t, LENGTH, 0.0);
-        held.anims_mut().into_iter().for_each(|a| *a = Anim::new(a.at(local)));
+        held.settle_at(local);
         held.speed = Anim::new(1.0);
         (held.transition, held.enter, held.leave) = (None, None, None);
         (held.fade_in, held.fade_out) = (0.0, 0.0);
@@ -551,7 +564,7 @@ impl App {
         let Some(c) = self.focus().filter(|c| !c.muted && self.project.media_of(c).is_some_and(|m| m.has_audio && m.kind == MediaKind::Video)).cloned() else {
             return self.say("Select a video with sound first.");
         };
-        let sound = Clip { id: self.project.new_id(), look: Look::default(), enter: None, leave: None, cycle: None, transition: None, ..c.clone() };
+        let sound = Clip { id: self.project.new_id(), look: Look::default(), look_keys: vec![], enter: None, leave: None, cycle: None, transition: None, ..c.clone() };
         self.project.clip_mut(c.id).unwrap().muted = true;
         self.place(sound, TrackKind::Audio, None);
     }
@@ -560,7 +573,13 @@ impl App {
         let Some(id) = self.focus().filter(|c| c.start <= t + 1e-6 && c.end() >= t - 1e-6).map(|c| c.id) else { return self.say("Put the playhead on a clip first.") };
         let sound = self.project.find(id).is_some_and(|(i, _)| self.project.tracks[i].kind == TrackKind::Audio);
         let c = self.project.clip_mut(id).unwrap();
-        c.toggle_key(t - c.start, tol, sound);
+        let what = match self.side {
+            _ if sound => Keyed::Sound,
+            inspector::Side::Look => Keyed::Look,
+            _ if c.source == Source::Adjust => Keyed::Look,
+            _ => Keyed::Place,
+        };
+        c.toggle_key(t - c.start, tol, what);
         self.selection = vec![id];
     }
     /// The keyframe before or after the playhead, on the clip being worked on.
@@ -617,8 +636,8 @@ impl App {
             if icons::button(ui, icons::MIRROR, "Mirror", any, false)
                 && let Some(id) = self.focus().map(|c| c.id)
             {
-                let look = &mut self.project.clip_mut(id).unwrap().look;
-                look.flip_h = !look.flip_h;
+                let (look, at) = self.look_now(id);
+                self.set_look(id, at, Look { flip_h: !look.flip_h, ..look });
             }
             if icons::button(ui, icons::ROTATE, "Turn a quarter", any, false)
                 && let Some(id) = self.focus().map(|c| c.id)
@@ -839,7 +858,7 @@ impl App {
             }
         }
     }
-    fn delete(&mut self, ripple: bool) {
+    pub fn delete(&mut self, ripple: bool) {
         for id in std::mem::take(&mut self.selection) {
             if !self.locked(id) {
                 self.project.delete(id, ripple);

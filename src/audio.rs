@@ -123,12 +123,15 @@ fn volume_expr(a: &Anim, skip: f64) -> String {
             Ease::Linear => u,
             Ease::Smooth => format!("({u}*{u}*(3-2*{u}))"),
             Ease::In => format!("pow({u},3)"),
-            Ease::Out => format!("(1-pow(1-{u},3))"),
+            // A volume that bounces is no use to anybody.
+            Ease::Out | Ease::Bounce => format!("(1-pow(1-{u},3))"),
+            Ease::Back => format!("(1+2.7*pow({u}-1,3)+1.7*pow({u}-1,2))"),
+            Ease::Spring => format!("(1-pow(1-{u},2)*cos(14*{u}))"),
             Ease::Hold => "0".into(),
         };
         e = format!("if(lt(t+{skip:.4},{:.4}),{:.4}+{:.4}*{shape},{e})", n.t, k.v, n.v - k.v);
     }
-    format!("if(lt(t+{skip:.4},{:.4}),{:.4},{e})", a.keys[0].t, a.keys[0].v)
+    format!("max(0,if(lt(t+{skip:.4},{:.4}),{:.4},{e}))", a.keys[0].t, a.keys[0].v)
 }
 
 /// Filters can outgrow a Windows command line, so they go through a file.

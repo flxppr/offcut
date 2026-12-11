@@ -74,6 +74,10 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
     let mut find_beats = false;
     let mut bake = None;
     let crossing = c.transition;
+    // Everything below changes the look as it is at this moment.
+    let seen_look = c.look_at(t);
+    let stored = std::mem::replace(&mut c.look, seen_look.clone());
+    let mut plain = false;
 
     let name = match (&c.source, &media) {
         (Source::Text(_), _) => "Text".into(),
@@ -149,15 +153,20 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
                 }
             });
             fade(ui, &mut c);
-            let l = &mut c.look;
             section(ui, "Crop", false, |ui| {
+                look_key(ui, &mut c, t, frame);
+                let l = &mut c.look;
                 for (i, name) in ["Left", "Top", "Right", "Bottom"].into_iter().enumerate() {
                     let most = 0.95 - l.crop[(i + 2) % 4]; // leave something to see
                     slider(ui, name, &mut l.crop[i], 0.0..=most);
                 }
                 slider(ui, "Round corners", &mut l.corner, 0.0..=1.0);
             });
-            section(ui, "Mask", false, |ui| mask(ui, &mut l.mask));
+            section(ui, "Mask", false, |ui| {
+                look_key(ui, &mut c, t, frame);
+                mask(ui, &mut c.look.mask);
+            });
+            let l = &mut c.look;
             if media.is_some() {
                 section(ui, "Green screen", false, |ui| {
                     ui.horizontal(|ui| {
@@ -237,9 +246,7 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
                     // The same piece of the file, played in more or less time.
                     let k = old / c.speed.base;
                     c.dur = frames(c.dur * k).min(next - c.start);
-                    for a in c.anims_mut().into_iter().skip(1) {
-                        a.keys.iter_mut().for_each(|key| key.t *= k);
-                    }
+                    c.stretch_keys(k);
                 } else {
                     c.dur = c.dur.min((app.project.max_dur(&c) / frame).floor() * frame).max(frame);
                 }
@@ -264,7 +271,17 @@ fn clip(app: &mut App, ui: &mut egui::Ui, id: u64) {
                 app.moves = Some(g);
             }
         }
-        Side::Look => look(ui, &mut c.look),
+        Side::Look => {
+            look_key(ui, &mut c, t, frame);
+            plain = look(ui, &mut c.look);
+        }
+    }
+    let look = std::mem::replace(&mut c.look, stored);
+    if plain {
+        c.look_keys.clear();
+        c.look = look;
+    } else if look != seen_look {
+        c.set_look(t, look, frame / 2.0);
     }
     // Changing a transition moves clips, so that is done afterwards.
     let wanted = std::mem::replace(&mut c.transition, crossing);
@@ -337,8 +354,8 @@ fn motions(ui: &mut egui::Ui, g: &mut Gallery, c: &mut Clip, shown: &mut u8, wor
     }
 }
 
-/// Filter, effects and colours.
-fn look(ui: &mut egui::Ui, l: &mut Look) {
+/// Filter, effects and colours. True when it was all put back.
+fn look(ui: &mut egui::Ui, l: &mut Look) -> bool {
     section(ui, "Filter", true, |ui| {
         let mut name = l.filter.as_ref().map(|f| f.name.clone());
         let now = name.clone().unwrap_or("None".into());
@@ -397,7 +414,8 @@ fn look(ui: &mut egui::Ui, l: &mut Look) {
         slider(ui, "Colour split", &mut l.rgb_split, 0.0..=1.0);
     });
     ui.add_space(4.0);
-    if ui.button("Reset it all").clicked() {
+    let reset = ui.button("Reset it all").clicked();
+    if reset {
         // The shape and place of the picture are not part of its look.
         *l = Look {
             corner: l.corner,
@@ -413,6 +431,27 @@ fn look(ui: &mut egui::Ui, l: &mut Look) {
             ..Default::default()
         };
     }
+    reset
+}
+
+/// The diamond for everything about the look at once.
+fn look_key(ui: &mut egui::Ui, c: &mut Clip, t: f64, frame: f64) {
+    let tol = frame / 2.0;
+    row(ui, "Keyframe", |ui| {
+        let here = c.look_keys.iter().position(|k| (k.t - t).abs() < tol);
+        if diamond(ui, here.is_some(), !c.look_keys.is_empty()).clicked() {
+            match here {
+                Some(_) => c.remove_look_key(t, tol),
+                None => c.put_look_key(t, c.look.clone(), tol),
+            }
+        }
+        let fresh = c.look_keys.is_empty();
+        match c.look_keys.iter_mut().find(|k| (k.t - t).abs() < tol) {
+            Some(k) => eases(ui, "look ease", &mut k.ease),
+            None if fresh => _ = ui.weak("Animates looks, crop and mask"),
+            None => {}
+        }
+    });
 }
 
 fn section(ui: &mut egui::Ui, name: &str, open: bool, body: impl FnOnce(&mut egui::Ui)) {
@@ -462,24 +501,31 @@ fn animated(ui: &mut egui::Ui, name: &str, a: &mut Anim, t: f64, frame: f64, sca
             }
         }
         if let Some(k) = a.key_near(t, tol).and_then(|i| a.keys.get_mut(i)) {
-            egui::ComboBox::from_id_salt(name).width(64.0).selected_text(ease_name(k.ease)).show_ui(ui, |ui| {
-                for e in Ease::ALL {
-                    ui.selectable_value(&mut k.ease, e, ease_name(e));
-                }
-            });
+            eases(ui, name, &mut k.ease);
         } else if a.keys.is_empty() && a.base != reset && ui.small_button("Reset").clicked() {
             a.base = reset;
         }
     });
 }
 
-fn ease_name(e: Ease) -> &'static str {
+fn eases(ui: &mut egui::Ui, id: &str, ease: &mut Ease) {
+    egui::ComboBox::from_id_salt(id).width(64.0).selected_text(ease_name(*ease)).show_ui(ui, |ui| {
+        for e in Ease::ALL {
+            ui.selectable_value(ease, e, ease_name(e));
+        }
+    });
+}
+
+pub fn ease_name(e: Ease) -> &'static str {
     match e {
         Ease::Linear => "Even",
         Ease::Smooth => "Smooth",
         Ease::In => "Slow start",
         Ease::Out => "Slow end",
         Ease::Hold => "Jump",
+        Ease::Back => "Overshoot",
+        Ease::Bounce => "Bounce",
+        Ease::Spring => "Spring",
     }
 }
 

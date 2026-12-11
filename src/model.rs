@@ -24,9 +24,12 @@ pub enum Ease {
     In,
     Out,
     Hold,
+    Back,
+    Bounce,
+    Spring,
 }
 impl Ease {
-    pub const ALL: [Ease; 5] = [Ease::Linear, Ease::Smooth, Ease::In, Ease::Out, Ease::Hold];
+    pub const ALL: [Ease; 8] = [Ease::Linear, Ease::Smooth, Ease::In, Ease::Out, Ease::Back, Ease::Bounce, Ease::Spring, Ease::Hold];
     pub fn apply(self, u: f64) -> f64 {
         match self {
             Ease::Linear => u,
@@ -34,6 +37,9 @@ impl Ease {
             Ease::In => u * u * u,
             Ease::Out => 1.0 - (1.0 - u).powi(3),
             Ease::Hold => 0.0,
+            Ease::Back => 1.0 + 2.7 * (u - 1.0).powi(3) + 1.7 * (u - 1.0).powi(2),
+            Ease::Bounce => bounce(u),
+            Ease::Spring => 1.0 - (1.0 - u).powi(2) * (u * 14.0).cos(),
         }
     }
 }
@@ -111,7 +117,8 @@ impl Anim {
         let mut t = first.t;
         while t < last.t - 1e-9 {
             let end = (t + step).min(last.t);
-            out.push((t, self.at((t + end) / 2.0)));
+            // Some ways to move overshoot, and time cannot stand still.
+            out.push((t, self.at((t + end) / 2.0).max(*SPEEDS.start())));
             t = end;
         }
         out.push((last.t, last.v));
@@ -412,6 +419,84 @@ impl Default for Look {
     }
 }
 
+impl Look {
+    /// Every number that can be animated.
+    fn numbers(&mut self) -> Vec<&mut f32> {
+        let mut out = vec![
+            &mut self.brightness,
+            &mut self.contrast,
+            &mut self.saturation,
+            &mut self.temperature,
+            &mut self.tint,
+            &mut self.hue,
+            &mut self.highlights,
+            &mut self.shadows,
+            &mut self.sharpen,
+            &mut self.fade,
+            &mut self.vignette,
+            &mut self.blur,
+            &mut self.rgb_split,
+            &mut self.grain,
+            &mut self.corner,
+            &mut self.key_tolerance,
+            &mut self.key_softness,
+        ];
+        out.extend(&mut self.crop);
+        out.extend(self.filter.as_mut().map(|f| &mut f.amount));
+        out.extend(self.effects.iter_mut().map(|e| &mut e.amount));
+        if let Some(m) = &mut self.mask {
+            out.extend([&mut m.x, &mut m.y, &mut m.w, &mut m.h, &mut m.turn, &mut m.feather]);
+        }
+        out
+    }
+    /// Somewhere between this and a look of the same makeup.
+    fn towards(&self, other: &Look, u: f64) -> Look {
+        let (mut out, mut other) = (self.clone(), other.clone());
+        for (a, b) in out.numbers().into_iter().zip(other.numbers()) {
+            *a += (*b - *a) * u as f32;
+        }
+        // Overshooting must not turn a crop or a blur inside out.
+        for v in [&mut out.sharpen, &mut out.fade, &mut out.vignette, &mut out.blur, &mut out.rgb_split, &mut out.grain, &mut out.corner] {
+            *v = v.max(0.0);
+        }
+        out.crop.iter_mut().for_each(|v| *v = v.clamp(0.0, 0.95));
+        out
+    }
+    /// The same makeup as `new`, with the numbers this one has.
+    fn remade(&self, new: &Look) -> Look {
+        let mut out = new.clone();
+        out.filter.iter_mut().for_each(|f| f.amount = self.filter.as_ref().filter(|old| old.name == f.name).map_or(f.amount, |old| old.amount));
+        for e in &mut out.effects {
+            e.amount = self.effects.iter().find(|old| old.kind == e.kind).map_or(e.amount, |old| old.amount);
+        }
+        if let (Some(m), Some(old)) = (&mut out.mask, self.mask) {
+            *m = Mask { shape: m.shape, invert: m.invert, ..old };
+        }
+        // The plain numbers come last, over a copy that lines up with them.
+        let mut plain = Look { filter: out.filter.clone(), effects: out.effects.clone(), mask: out.mask, ..self.clone() };
+        for (to, from) in out.numbers().into_iter().zip(plain.numbers()) {
+            *to = *from;
+        }
+        out
+    }
+}
+
+/// The whole look of a clip at one moment.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct LookKey {
+    pub t: f64,
+    pub look: Look,
+    pub ease: Ease,
+}
+
+/// What a keyframe holds on to.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Keyed {
+    Place,
+    Sound,
+    Look,
+}
+
 named! {
     TransitionKind {
         Crossfade = "Crossfade", DipToBlack = "Dip to black", DipToWhite = "Flash", Blur = "Blur", Wipe = "Wipe",
@@ -490,7 +575,10 @@ pub struct Clip {
     pub fade_in: f64,
     pub fade_out: f64,
     pub transition: Option<Transition>,
+    /// How it looks while the look has no keyframes.
     pub look: Look,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub look_keys: Vec<LookKey>,
     pub muted: bool,
     #[serde(default)]
     pub enter: Option<Motion>,
@@ -529,6 +617,7 @@ impl Clip {
             fade_out: 0.0,
             transition: None,
             look: Look::default(),
+            look_keys: vec![],
             muted: false,
             enter: None,
             leave: None,
@@ -545,14 +634,46 @@ impl Clip {
     pub fn anims_mut(&mut self) -> [&mut Anim; 7] {
         [&mut self.speed, &mut self.x, &mut self.y, &mut self.scale, &mut self.rotation, &mut self.opacity, &mut self.volume]
     }
-    /// What a keyframe of the whole clip holds on to.
-    fn keyed(&mut self, sound: bool) -> Vec<&mut Anim> {
-        if sound { vec![&mut self.volume] } else { vec![&mut self.x, &mut self.y, &mut self.scale, &mut self.rotation, &mut self.opacity] }
+    /// What it looks like at `t` seconds in.
+    pub fn look_at(&self, t: f64) -> Look {
+        let k = &self.look_keys;
+        let i = k.partition_point(|k| k.t <= t);
+        match (i.checked_sub(1).map(|i| &k[i]), k.get(i)) {
+            (Some(a), Some(b)) => a.look.towards(&b.look, a.ease.apply((t - a.t) / (b.t - a.t))),
+            (Some(only), None) | (None, Some(only)) => only.look.clone(),
+            (None, None) => self.look.clone(),
+        }
+    }
+    /// Changes the look, or the look at this moment once it is animated.
+    pub fn set_look(&mut self, t: f64, new: Look, tol: f64) {
+        // Filters and effects come and go everywhere. Only how strong they are changes over time.
+        for k in &mut self.look_keys {
+            k.look = k.look.remade(&new);
+        }
+        if !self.look_keys.is_empty() && self.look_at(t) != new {
+            self.put_look_key(t, new.clone(), tol);
+        }
+        self.look = new;
+    }
+    pub fn put_look_key(&mut self, t: f64, look: Look, tol: f64) {
+        match self.look_keys.iter().position(|k| (k.t - t).abs() < tol) {
+            Some(i) => self.look_keys[i].look = look,
+            None => {
+                let i = self.look_keys.partition_point(|k| k.t < t);
+                self.look_keys.insert(i, LookKey { t, look, ease: Ease::Smooth });
+            }
+        }
+    }
+    pub fn remove_look_key(&mut self, t: f64, tol: f64) {
+        if let Some(i) = self.look_keys.iter().position(|k| (k.t - t).abs() < tol) {
+            self.look = self.look_keys.remove(i).look;
+        }
     }
     /// The moments that have keyframes, in order.
     pub fn key_times(&self) -> Vec<f64> {
         let all = [&self.speed, &self.x, &self.y, &self.scale, &self.rotation, &self.opacity, &self.volume];
-        let mut t: Vec<f64> = all.into_iter().flat_map(|a| &a.keys).map(|k| k.t).filter(|t| *t >= -1e-6 && *t <= self.dur + 1e-6).collect();
+        let looks = self.look_keys.iter().map(|k| k.t);
+        let mut t: Vec<f64> = all.into_iter().flat_map(|a| &a.keys).map(|k| k.t).chain(looks).filter(|t| *t >= -1e-6 && *t <= self.dur + 1e-6).collect();
         t.sort_by(f64::total_cmp);
         t.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
         t
@@ -560,13 +681,28 @@ impl Clip {
     pub fn has_key(&self, t: f64, tol: f64) -> bool {
         self.key_times().iter().any(|k| (k - t).abs() < tol)
     }
-    /// Holds on to where the clip is at `t`, or lets go when it already does.
-    pub fn toggle_key(&mut self, t: f64, tol: f64, sound: bool) {
+    /// Holds on to how the clip is at `t`, or lets go when it already does.
+    pub fn toggle_key(&mut self, t: f64, tol: f64, what: Keyed) {
         if self.has_key(t, tol) {
-            self.anims_mut().into_iter().for_each(|a| a.remove_key(t, tol));
-        } else {
-            self.keyed(sound).into_iter().for_each(|a| a.put_key(t, a.at(t), tol));
+            self.remove_keys(t, tol);
+            return;
         }
+        match what {
+            Keyed::Look => self.put_look_key(t, self.look_at(t), tol),
+            Keyed::Sound => self.volume.put_key(t, self.volume.at(t), tol),
+            Keyed::Place => [&mut self.x, &mut self.y, &mut self.scale, &mut self.rotation, &mut self.opacity].into_iter().for_each(|a| a.put_key(t, a.at(t), tol)),
+        }
+    }
+    pub fn remove_keys(&mut self, t: f64, tol: f64) {
+        self.anims_mut().into_iter().for_each(|a| a.remove_key(t, tol));
+        self.remove_look_key(t, tol);
+    }
+    /// How the clip moves on from the keyframe at `t`.
+    pub fn set_ease(&mut self, t: f64, ease: Ease, tol: f64) {
+        for a in self.anims_mut() {
+            a.keys.iter_mut().filter(|k| (k.t - t).abs() < tol).for_each(|k| k.ease = ease);
+        }
+        self.look_keys.iter_mut().filter(|k| (k.t - t).abs() < tol).for_each(|k| k.ease = ease);
     }
     /// Moves every keyframe at `from` to `to`.
     pub fn move_keys(&mut self, from: f64, to: f64, tol: f64) {
@@ -578,6 +714,23 @@ impl Clip {
                 a.keys.insert(i, Key { t: to, ..k });
             }
         }
+        if let Some(i) = self.look_keys.iter().position(|k| (k.t - from).abs() < tol) {
+            let k = self.look_keys.remove(i);
+            self.look_keys.retain(|other| (other.t - to).abs() >= tol);
+            let i = self.look_keys.partition_point(|other| other.t < to);
+            self.look_keys.insert(i, LookKey { t: to, ..k });
+        }
+    }
+    /// Keeps keyframes on the same pictures when a clip gets `k` times as long.
+    pub fn stretch_keys(&mut self, k: f64) {
+        self.anims_mut().into_iter().skip(1).flat_map(|a| &mut a.keys).for_each(|key| key.t *= k);
+        self.look_keys.iter_mut().for_each(|key| key.t *= k);
+    }
+    /// Stops moving, and stays as it is at `t`.
+    pub fn settle_at(&mut self, t: f64) {
+        self.look = self.look_at(t);
+        self.look_keys.clear();
+        self.anims_mut().into_iter().for_each(|a| *a = Anim::new(a.at(t)));
     }
     /// Moves the left edge to `start` and keeps everything else where it is on screen.
     pub fn trim_left(&mut self, start: f64) {
@@ -588,6 +741,7 @@ impl Clip {
         for a in self.anims_mut() {
             *a = a.shifted(by);
         }
+        self.look_keys.iter_mut().for_each(|k| k.t -= by);
     }
     /// The file second that plays `local` seconds into the clip.
     pub fn src_at(&self, local: f64) -> f64 {
@@ -690,6 +844,7 @@ pub enum Reveal {
 #[derive(Clone)]
 pub struct Layer<'a> {
     pub clip: &'a Clip,
+    pub look: Look,
     /// Seconds since the clip started. Past the end while a transition holds the old clip.
     pub local: f64,
     pub x: f64,
@@ -867,10 +1022,11 @@ fn layer(clip: &Clip, t: f64, held: bool) -> Layer<'_> {
     let local = t - clip.start;
     let mut l = Layer {
         clip,
+        look: clip.look_at(local),
         local,
         x: clip.x.at(local),
         y: clip.y.at(local),
-        scale: clip.scale.at(local),
+        scale: clip.scale.at(local).max(0.001),
         stretch: 1.0,
         rotation: clip.rotation.at(local),
         opacity: clip.opacity.at(local) * if held { 1.0 } else { clip.fade(local) },
@@ -1192,15 +1348,52 @@ mod tests {
     fn keyframes_can_be_added_moved_and_removed() {
         let mut c = Clip::new(1, Source::Media(1), 0.0, 4.0);
         c.x.base = 0.2;
-        c.toggle_key(1.0, 0.01, false);
+        c.toggle_key(1.0, 0.01, Keyed::Place);
         c.x.set(3.0, 0.8, 0.01); // dragging the picture later on makes the second one
         assert!((c.x.at(2.0) - 0.5).abs() < 1e-9);
         assert_eq!(c.key_times(), [1.0, 3.0]);
         c.move_keys(3.0, 2.0, 0.01);
         assert_eq!((c.key_times(), c.x.at(2.0)), (vec![1.0, 2.0], 0.8));
-        c.toggle_key(2.0, 0.01, false);
-        c.toggle_key(1.0, 0.01, false);
+        c.toggle_key(2.0, 0.01, Keyed::Place);
+        c.toggle_key(1.0, 0.01, Keyed::Place);
         assert!(c.key_times().is_empty() && (c.x.base, c.scale.base) == (0.2, 1.0));
+    }
+
+    #[test]
+    fn looks_can_be_animated() {
+        let mut p = project();
+        let c = p.clip_mut(2).unwrap();
+        let glitch = Effect { kind: EffectKind::Glitch, amount: 0.0, speed: 1.0 };
+        c.look.effects.push(glitch);
+        c.toggle_key(1.0, 0.01, Keyed::Look);
+        let strong = Look { brightness: 0.8, effects: vec![Effect { amount: 1.0, ..glitch }], ..c.look_at(3.0) };
+        c.set_look(3.0, strong, 0.01);
+        c.set_ease(1.0, Ease::Linear, 0.01);
+        let mid = c.look_at(2.0);
+        assert!((mid.brightness - 0.4).abs() < 1e-6 && (mid.effects[0].amount - 0.5).abs() < 1e-6);
+        // A filter put on later is there all the time, and does not make a keyframe of its own.
+        let filter = Some(Filter { name: "Vivid".into(), amount: 0.8 });
+        c.set_look(2.0, Look { filter: filter.clone(), ..mid }, 0.01);
+        assert_eq!(c.key_times(), [1.0, 3.0]);
+        assert!([0.0, 1.0, 2.0, 4.0].iter().all(|t| c.look_at(*t).filter == filter));
+        assert_eq!((c.look_at(0.0).brightness, c.look_at(4.0).brightness), (0.0, 0.8));
+        // Cutting it in two changes nothing on screen.
+        let whole = p.clip(2).unwrap().clone();
+        let right = p.split(2, 3.5).unwrap();
+        let close = |a: &Look, b: &Look| (a.brightness - b.brightness).abs() < 1e-5;
+        for t in [2.5, 2.8, 3.5] {
+            assert!(close(&whole.look_at(t), &p.clip(right).unwrap().look_at(t - 2.5)), "{t}");
+        }
+    }
+
+    #[test]
+    fn every_way_to_move_arrives() {
+        for e in Ease::ALL.into_iter().filter(|e| *e != Ease::Hold) {
+            assert!(e.apply(0.0).abs() < 1e-9 && (e.apply(1.0) - 1.0).abs() < 1e-9, "{e:?}");
+        }
+        let mut speed = Anim::new(1.0);
+        speed.keys = vec![Key { t: 0.0, v: 4.0, ease: Ease::Spring }, Key { t: 1.0, v: 0.1, ease: Ease::Spring }];
+        assert!(speed.pieces(0.0, 2.0).iter().all(|p| p.speed > 0.0));
     }
 
     #[test]

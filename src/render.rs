@@ -225,12 +225,12 @@ impl Compositor {
             let (cw, ch) = (c.w as f64, c.h as f64);
             if l.clip.source == Source::Adjust {
                 let flat = Layer { x: 0.0, y: 0.0, rotation: 0.0, stretch: 1.0, ..l.clone() };
-                let at = add(uniforms(&flat, &l.clip.look, (cw, ch), false, cw, ch, c.t));
+                let at = add(uniforms(&flat, &l.look, (cw, ch), false, cw, ch, c.t));
                 quads.push(Quad { at, cell: *i, blend: Blend::Normal, of: Of::Behind });
             } else if let Some(pic) = self.slots.get(&l.clip.id).and_then(|s| s.pic.as_ref()) {
                 let size = layer_size(l, c.p.media_of(l.clip), (pic.w as f64, pic.h as f64), cw, ch);
-                let at = add(uniforms(l, &l.clip.look, size, pic.uv.is_some(), cw, ch, c.t));
-                quads.push(Quad { at, cell: *i, blend: l.clip.look.blend, of: Of::Clip(l.clip.id) });
+                let at = add(uniforms(l, &l.look, size, pic.uv.is_some(), cw, ch, c.t));
+                quads.push(Quad { at, cell: *i, blend: l.look.blend, of: Of::Clip(l.clip.id) });
             }
         }
         if quads.iter().any(|q| matches!(q.of, Of::Behind)) && self.behind.as_ref().is_none_or(|b| b.w != w || b.h != h) {
