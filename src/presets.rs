@@ -117,40 +117,10 @@ pub const STICKERS: &str = "😀😂🤣😊😍🥰😘😜🤪😎🤩🥳😏
 ⚽🏀🏈🎾🎮🎲🎯🏆🥇🎸🎧🎤🎬📷📱💻⏰💡💰💵💎🔑🔒🎁🎈🎉🎊👑💍👟🚗🚀⛵🏠🗽\
 ✅❌❓❗⚠🚫🔴🟠🟡🟢🔵🟣⚫⚪➡⬅⬆⬇🔄▶⏸🔔🔊🏁📌📍";
 
-/// The pictures on the library's tiles: 0 is Akihabara at night, 1 the sea by day.
-pub fn sample(n: u8) -> (u32, u32, Vec<u8>) {
-    let (w, h) = (192, 108);
-    // Akihabara Electric Town at night, by Phineyes, Wikimedia Commons, CC0 1.0;
-    // cropped to 16:9 and reduced to raw RGBA.
-    if n == 0 {
-        return (w as u32, h as u32, include_bytes!("akihabara.rgba").to_vec());
-    }
-    let mix = |a: [f32; 3], b: [f32; 3], k: f32| std::array::from_fn::<f32, 3, _>(|i| a[i] + (b[i] - a[i]) * k.clamp(0.0, 1.0));
-    let mut out = Vec::with_capacity(w * h * 4);
-    for py in 0..h {
-        for px in 0..w {
-            let (x, y) = (px as f32 / w as f32, py as f32 / h as f32);
-            let hill = |at: f32, tall: f32, f: f32, shift: f32| at - tall * ((x * f + shift).sin() * 0.6 + (x * f * 2.3 + shift).sin() * 0.4);
-            let disc = |cx: f32, cy: f32, r: f32| ((r - ((x - cx) * 16.0 / 9.0).hypot(y - cy)) * h as f32).clamp(0.0, 1.0);
-            let c = if n == 0 {
-                let mut c = mix([0.20, 0.24, 0.52], [0.98, 0.62, 0.36], y / 0.62);
-                c = mix(c, [1.0, 0.93, 0.66], disc(0.64, 0.46, 0.15));
-                c = mix(c, [0.36, 0.28, 0.46], (y - hill(0.58, 0.10, 7.0, 0.6)) * 60.0);
-                c = mix(c, [0.20, 0.34, 0.24], (y - hill(0.74, 0.07, 9.0, 2.0)) * 60.0);
-                c = mix(c, [0.86, 0.22, 0.20], disc(0.28, 0.74, 0.085));
-                mix(c, [0.94, 0.76, 0.62], disc(0.28, 0.58, 0.055))
-            } else {
-                let mut c = mix([0.30, 0.62, 0.92], [0.82, 0.93, 0.98], y / 0.5);
-                c = mix(c, [1.0, 1.0, 1.0], disc(0.28, 0.2, 0.07).max(disc(0.36, 0.17, 0.09)).max(disc(0.45, 0.21, 0.06)));
-                c = mix(c, mix([0.10, 0.48, 0.66], [0.16, 0.66, 0.68], (y - 0.5) * 3.0), (y - 0.5) * 200.0);
-                c = mix(c, [0.96, 0.86, 0.64], (y - hill(0.82, 0.03, 5.0, 1.0)) * 60.0);
-                mix(c, [0.97, 0.45, 0.25], disc(0.72, 0.5, 0.1) * if y < 0.5 { 1.0 } else { 0.0 })
-            };
-            out.extend(c.map(|v| (v * 255.0) as u8));
-            out.push(255);
-        }
-    }
-    (w as u32, h as u32, out)
+/// The picture every library tile previews on: Akihabara Electric Town at night,
+/// by Phineyes, Wikimedia Commons, CC0 1.0; cropped to 16:9 and reduced to raw RGBA.
+pub fn sample(_n: u8) -> (u32, u32, Vec<u8>) {
+    (192, 108, include_bytes!("akihabara.rgba").to_vec())
 }
 
 #[cfg(test)]
