@@ -53,10 +53,10 @@ fn groups(tab: Tab) -> &'static [(&'static str, &'static [&'static str])] {
         ],
         Tab::Transitions => &[
             ("All", &[]),
-            ("Basic", &["Crossfade", "Dip to black", "Flash", "Blur", "Glow", "Strobe"]),
-            ("Camera", &["Zoom", "Punch in", "Pull out", "Spin", "Swing", "Shake", "Flip", "Pop"]),
-            ("Slide", &["Slide", "Slide up", "Slide right", "Slide down", "Cover", "Drop in", "Whip pan", "Whip up", "Squeeze", "Stretch"]),
-            ("Mask", &["Wipe", "Wipe up", "Wipe left", "Wipe down", "Diagonal", "Circle", "Diamond", "Clock", "Blinds", "Shutters", "Doors", "Checkers"]),
+            ("Basic", &["Crossfade", "Dip to black", "Flash", "Blur", "Glow", "Strobe", "Dissolve"]),
+            ("Camera", &["Zoom", "Punch in", "Pull out", "Spin", "Swing", "Shake", "Flip", "Pop", "Roll"]),
+            ("Slide", &["Slide", "Slide up", "Slide right", "Slide down", "Cover", "Drop in", "Bounce in", "Whip pan", "Whip right", "Whip up", "Whip down", "Squeeze", "Stretch"]),
+            ("Mask", &["Wipe", "Wipe up", "Wipe left", "Wipe down", "Diagonal", "Circle", "Diamond", "Clock", "Blinds", "Shutters", "Fan", "Doors", "Checkers", "Zigzag", "Heart", "Star"]),
             ("Glitch", &["Glitch", "Mosaic"]),
         ],
         Tab::Filters => &[

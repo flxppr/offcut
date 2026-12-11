@@ -107,6 +107,15 @@ fn wander(x: f32) -> f32 {
     return mix(chance(x, 3.0), chance(x + 1.0, 3.0), f * f * (3.0 - 2.0 * f)) * 2.0 - 1.0;
 }
 
+// Soft random patches.
+fn cloud(p: vec2f) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let top = mix(chance(i.x, i.y), chance(i.x + 1.0, i.y), u.x);
+    return mix(top, mix(chance(i.x, i.y + 1.0), chance(i.x + 1.0, i.y + 1.0), u.x), u.y);
+}
+
 fn turned(d: vec2f, a: f32) -> vec2f {
     return vec2f(d.x * cos(a) - d.y * sin(a), d.x * sin(a) + d.y * cos(a));
 }
@@ -192,6 +201,14 @@ fn revealed(s: vec2f) -> f32 {
             let odd = (i32(floor(at.x)) + i32(floor(at.y))) & 1;
             x = (fract(at.x) + f32(odd)) * 0.5;
         }
+        case 12u: {
+            let at = s * vec2f(L.how.w, 1.0);
+            x = 0.04 + 0.92 * clamp(cloud(at * 7.0) * 0.6 + cloud(at * 19.0) * 0.4, 0.0, 1.0);
+        }
+        case 13u: { x = (heart(vec2f(d.x * L.how.w, 0.5 - d.y)) + 0.4) / 1.5; }
+        case 14u: { x = (star(vec2f(d.x * L.how.w, -d.y) * 2.5) + 0.5) / 2.8; }
+        case 15u: { x = abs(atan2(d.x, -d.y)) / TAU * 2.0; }
+        case 16u: { x = (s.x + 0.08 * abs(fract(s.y * 6.0) * 2.0 - 1.0)) / 1.08; }
         default: {}
     }
     return 1.0 - smoothstep(a - 0.004, a + 0.004, x);

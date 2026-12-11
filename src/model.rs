@@ -577,6 +577,8 @@ named! {
         WipeLeft = "Wipe left", WipeDown = "Wipe down", Diamond = "Diamond", Shutters = "Shutters", Checkers = "Checkers",
         SlideRight = "Slide right", SlideDown = "Slide down", WhipUp = "Whip up", PullOut = "Pull out", Shake = "Shake",
         Swing = "Swing", Stretch = "Stretch", Glow = "Glow", Pop = "Pop",
+        Dissolve = "Dissolve", Heart = "Heart", Star = "Star", Fan = "Fan", Zigzag = "Zigzag", Roll = "Roll", Bounce = "Bounce in",
+        WhipRight = "Whip right", WhipDown = "Whip down",
     }
 }
 named! {
@@ -1012,6 +1014,11 @@ pub enum Reveal {
     Diamond,
     Shutters,
     Checkers,
+    Dissolve,
+    Heart,
+    Star,
+    Fan,
+    Zigzag,
 }
 
 /// One picture to draw, with everything that changes over time worked out.
@@ -1541,6 +1548,27 @@ fn cross(kind: TransitionKind, p: f64, old: Option<&mut Layer>, new: &mut Layer)
         T::Diamond => new.reveal = (e, Reveal::Diamond),
         T::Shutters => new.reveal = (e, Reveal::Shutters),
         T::Checkers => new.reveal = (e, Reveal::Checkers),
+        T::Dissolve => new.reveal = (p, Reveal::Dissolve),
+        T::Heart => new.reveal = (e, Reveal::Heart),
+        T::Star => new.reveal = (e, Reveal::Star),
+        T::Fan => new.reveal = (e, Reveal::Fan),
+        T::Zigzag => new.reveal = (e, Reveal::Zigzag),
+        T::Roll => {
+            new.opacity *= half;
+            new.rotation -= 180.0 * (1.0 - e);
+            // Enough to cover the corners while it is turned.
+            new.scale *= 1.0 + 1.3 * mid;
+            new.blur += mid * 0.4;
+        }
+        T::Bounce => new.x += 1.0 - bounce(p),
+        T::WhipRight => {
+            new.x -= 1.0 - e;
+            new.blur += mid * 0.8;
+        }
+        T::WhipDown => {
+            new.y -= 1.0 - e;
+            new.blur += mid * 0.8;
+        }
         T::SlideRight => new.x -= 1.0 - e,
         T::SlideDown => new.y -= 1.0 - e,
         T::WhipUp => {
@@ -1610,6 +1638,20 @@ fn cross(kind: TransitionKind, p: f64, old: Option<&mut Layer>, new: &mut Layer)
         }
         T::Glitch => old.glitch += mid,
         T::Mosaic => old.mosaic += mid,
+        T::Roll => {
+            old.rotation += 180.0 * e;
+            old.scale *= 1.0 + 1.3 * mid;
+            old.blur += mid * 0.4;
+        }
+        T::Bounce => old.x -= bounce(p),
+        T::WhipRight => {
+            old.x += e;
+            old.blur += mid * 0.8;
+        }
+        T::WhipDown => {
+            old.y += e;
+            old.blur += mid * 0.8;
+        }
         T::SlideRight => old.x += e,
         T::SlideDown => old.y += e,
         T::WhipUp => {
