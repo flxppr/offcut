@@ -407,6 +407,33 @@ fn look(ui: &mut egui::Ui, l: &mut Look) -> bool {
         slider(ui, "Fade", &mut l.fade, 0.0..=1.0);
         slider(ui, "Sharpen", &mut l.sharpen, 0.0..=1.0);
     });
+    section(ui, "One colour at a time", false, |ui| {
+        let id = ui.scope_id().with("hue");
+        let mut now = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (i, name) in HUES.iter().enumerate() {
+                let (rect, r) = ui.allocate_exact_size(vec2(24.0, 24.0), egui::Sense::click());
+                let [cr, cg, cb] = [[230, 60, 60], [240, 140, 40], [235, 215, 60], [80, 200, 80], [60, 200, 200], [70, 100, 240], [150, 80, 230], [235, 80, 180]][i];
+                ui.painter().circle_filled(rect.center(), 8.0, Color32::from_rgb(cr, cg, cb));
+                if i == now {
+                    ui.painter().circle_stroke(rect.center(), 11.0, egui::Stroke::new(1.5, Color32::WHITE));
+                }
+                // Changed ones have a dot.
+                if l.hsl[i] != [0.0; 3] {
+                    ui.painter().circle_filled(rect.center(), 2.5, Color32::WHITE);
+                }
+                r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, i == now, *name));
+                if r.on_hover_text(*name).clicked() {
+                    now = i;
+                }
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(id, now));
+        for (v, name) in l.hsl[now].iter_mut().zip(["Hue", "Saturation", "Brightness"]) {
+            slider(ui, name, v, -1.0..=1.0);
+        }
+    });
     section(ui, "Finish", true, |ui| {
         slider(ui, "Blur", &mut l.blur, 0.0..=1.0);
         slider(ui, "Vignette", &mut l.vignette, 0.0..=1.0);

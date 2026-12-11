@@ -491,4 +491,20 @@ mod tests {
         assert!((20..50).contains(&(l - r)), "left {l}, right {r}");
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn one_colour_changes_by_itself() {
+        let dir = scratch("hsl");
+        let file = make(&dir, "two.mp4", &["-f", "lavfi", "-i", "color=red:s=160x180:d=1,pad=320:180:0:0:blue", "-pix_fmt", "yuv420p"]);
+        let mut p = Project { width: 320, height: 180, ..Default::default() };
+        p.media = vec![probe(&file, 1).unwrap()];
+        p.tracks[0].insert(Clip::new(2, Source::Media(1), 0.0, 1.0));
+        p.clip_mut(2).unwrap().look.hsl[0] = [1.0, 0.0, 0.0];
+        let out = dir.join("out.mp4");
+        export(&p, &out);
+        let (l, r) = (pixel(&out, 0.5, 80, 90), pixel(&out, 0.5, 240, 90));
+        assert!(l[1] > 90 && l[0] > 180, "red turned orange: {l:?}");
+        assert!(r[2] > 200 && r[0] < 40 && r[1] < 40, "blue stayed: {r:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

@@ -16,7 +16,8 @@ struct Layer {
     filt_a: vec4f,    // filter: contrast, saturation, temperature, tint
     filt_b: vec4f,    // filter: shadow colour, fade
     filt_c: vec4f,    // filter: highlight colour, amount
-    list: array<vec4f, 4>, // effects: kind (0 for none), amount, seconds
+    list: array<vec4f, 4>, // effects: kind (0 for none), amount, seconds. The first w is 1 when hsl has something in it
+    hsl: array<vec4f, 8>,  // hue, saturation, brightness of one range of colours each
 };
 @group(0) @binding(0) var<uniform> L: Layer;
 @group(1) @binding(0) var tex: texture_2d<f32>;
@@ -327,6 +328,35 @@ fn touched(start: vec3f, uv: vec2f, at: vec2f) -> vec3f {
     return c;
 }
 
+fn to_hsv(c: vec3f) -> vec3f {
+    let hi = max(c.r, max(c.g, c.b));
+    let d = hi - min(c.r, min(c.g, c.b));
+    if d < 1e-5 { return vec3f(0.0, 0.0, hi); }
+    var h = (c.r - c.g) / d + 4.0;
+    if hi == c.r { h = (c.g - c.b) / d; } else if hi == c.g { h = (c.b - c.r) / d + 2.0; }
+    return vec3f(fract(h / 6.0 + 1.0), d / max(hi, 1e-5), hi);
+}
+fn from_hsv(c: vec3f) -> vec3f {
+    let k = clamp(abs(fract(c.x + vec3f(0.0, 2.0, 1.0) / 3.0) * 6.0 - 3.0) - 1.0, vec3f(0.0), vec3f(1.0));
+    return c.z * mix(vec3f(1.0), k, c.y);
+}
+// Each colour belongs to the two ranges it lies between.
+fn recoloured(start: vec3f) -> vec3f {
+    var at = array<f32, 9>(0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 280.0, 320.0, 360.0);
+    let c = to_hsv(clamp(start, vec3f(0.0), vec3f(1.0)));
+    let h = c.x * 360.0;
+    var by = vec3f(0.0);
+    for (var i = 0; i < 8; i++) {
+        if h >= at[i] && h <= at[i + 1] {
+            by = mix(L.hsl[i].xyz, L.hsl[(i + 1) % 8].xyz, smoothstep(at[i], at[i + 1], h));
+        }
+    }
+    // Greys have no colour to change.
+    let sure = smoothstep(0.02, 0.2, c.y);
+    let moved = from_hsv(vec3f(fract(c.x + by.x * sure / 12.0 + 1.0), clamp(c.y * (1.0 + by.y * sure), 0.0, 1.0), c.z));
+    return clamp(moved * (1.0 + by.z * 0.6 * sure * sqrt(c.y)), vec3f(0.0), vec3f(1.0));
+}
+
 // The ready-made filter.
 fn graded(c: vec3f) -> vec3f {
     if L.filt_c.w <= 0.0 { return c; }
@@ -375,6 +405,7 @@ fn shade(v: V) -> vec4f {
     rgb += 0.35 * (L.tone2.z * l * l + L.tone2.w * (1.0 - l) * (1.0 - l));
     rgb = mix(vec3f(luma(rgb)), rgb, 1.0 + L.tone.z);
     if L.tone2.y != 0.0 { rgb = hue_turned(rgb, L.tone2.y * 0.5 * TAU); }
+    if L.list[0].w > 0.5 { rgb = recoloured(rgb); }
     rgb = rgb * (1.0 - 0.22 * L.tone3.y) + 0.14 * L.tone3.y;
     rgb = touched(graded(rgb), v.uv, at);
     let q = v.uv - 0.5;
